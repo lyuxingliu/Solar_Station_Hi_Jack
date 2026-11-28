@@ -1,0 +1,1655 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="csrf-token" content="{{ csrf_token }}">
+<title>太陽能監控系統</title>
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#0b1120">
+<script src="/static/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #f1f5f9; --card: #ffffff; --text: #0f172a; --muted: #64748b;
+    --border: #e2e8f0; --primary: #2563eb; --ok: #16a34a; --warn: #d97706; --danger: #dc2626;
+    --chip-bg: #e2e8f0;
+  }
+  [data-theme="dark"] {
+    --bg: #0b1120; --card: #162032; --text: #f1f5f9; --muted: #94a3b8;
+    --border: #263449; --primary: #3b82f6; --ok: #22c55e; --warn: #f59e0b; --danger: #ef4444;
+    --chip-bg: #1e293b;
+  }
+  * { box-sizing: border-box; }
+  html, body { max-width: 100%; overflow-x: hidden; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+  .topbar {
+    position: sticky; top: 0; z-index: 20; background: var(--card); border-bottom: 1px solid var(--border);
+    padding: 10px 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 10px;
+  }
+  .brand { font-weight: 700; font-size: 1.05rem; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+  .badge { padding: 3px 9px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; max-width: 100%; white-space: nowrap; }
+  .badge-ok { background: rgba(34,197,94,0.16); color: var(--ok); }
+  .badge-danger { background: rgba(239,68,68,0.16); color: var(--danger); }
+  .badge-primary { background: rgba(59,130,246,0.16); color: var(--primary); }
+  .badge-orange { background: rgba(249,115,22,0.18); color: #f97316; }
+  .actions { display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap; min-width: 0; }
+  button, .btn {
+    border: 1px solid var(--border); background: var(--card); color: var(--text);
+    padding: 7px 12px; border-radius: 8px; cursor: pointer; font-size: 0.88rem; font-weight: 500; text-decoration: none;
+    max-width: 100%;
+  }
+  .btn-primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+  .btn-warn { background: var(--warn); color: #fff; border-color: var(--warn); }
+  .btn-ok { background: var(--ok); color: #fff; border-color: var(--ok); }
+  .btn-danger { background: var(--danger); color: #fff; border-color: var(--danger); }
+  .container { max-width: 1280px; width: 100%; margin: 0 auto; padding: 14px; }
+
+  /* 故障告警橫幅 */
+  #alertBanner { display: none; margin-bottom: 14px; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--danger); background: rgba(239,68,68,0.12); word-break: break-word; }
+  .alert-item { font-size: 0.92rem; font-weight: 600; color: var(--danger); margin: 3px 0; }
+  .alert-item.warning { color: var(--warn); }
+
+  /* 分頁導覽 */
+  .tabs { display: flex; gap: 6px; overflow-x: auto; -webkit-overflow-scrolling: touch; padding-bottom: 8px; margin-bottom: 14px; border-bottom: 1px solid var(--border); }
+  .tab-btn { border: none; background: transparent; padding: 8px 13px; border-radius: 8px; color: var(--muted); font-weight: 600; white-space: nowrap; flex-shrink: 0; }
+  .tab-btn.active { background: var(--primary); color: #fff; }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+
+  /* 儀表板卡片 */
+  .quick-bar {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px;
+    margin-bottom: 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .quick-bar > div { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  @media (min-width: 640px) { .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (min-width: 1024px) { .grid { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
+  .metric-card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; min-width: 0;
+  }
+  .metric-label { font-size: 0.82rem; color: var(--muted); margin-bottom: 6px; overflow-wrap: anywhere; }
+  .metric-val { font-size: 1.5rem; font-weight: 700; letter-spacing: -0.5px; overflow-wrap: anywhere; }
+  .metric-unit { font-size: 0.85rem; color: var(--muted); margin-left: 3px; font-weight: 500; }
+
+  /* 卡片區塊與表單 */
+  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 14px; min-width: 0; overflow-wrap: anywhere; }
+  .panel h3 { margin: 0 0 12px; font-size: 1.05rem; }
+  .form-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  @media (min-width: 768px) {
+    .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .field-wide { grid-column: span 2; }
+  }
+  .field { min-width: 0; }
+  .field label { display: block; font-size: 0.84rem; color: var(--muted); margin-bottom: 5px; line-height: 1.45; }
+  .field input[type="text"], .field input[type="password"], .field input[type="email"], .field input[type="number"], .field select {
+    width: 100%; min-width: 0; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--text); font-size: 0.95rem;
+  }
+  .num-stepper { display: flex; gap: 6px; align-items: center; width: 100%; min-width: 0; }
+  .num-stepper button { flex-shrink: 0; min-width: 34px; padding: 8px 10px; }
+  .num-stepper input { flex: 1; min-width: 0; }
+  .check-row { display: flex; align-items: flex-start; gap: 8px; margin: 8px 0; font-size: 0.94rem; cursor: pointer; line-height: 1.4; }
+  .check-row input { width: 18px; height: 18px; flex-shrink: 0; margin-top: 2px; }
+
+  /* 歷史曲線控制 */
+  .chip-wrap { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 14px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px;
+    background: var(--chip-bg); font-size: 0.8rem; cursor: pointer; border: 1px solid transparent; user-select: none; max-width: 100%;
+  }
+  .chip.active { border-color: var(--primary); font-weight: 600; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+  .chart-box { position: relative; height: 380px; width: 100%; }
+  @media (max-width: 640px) {
+    .container { padding: 10px; }
+    .panel, .quick-bar, .flow-panel { padding: 12px; }
+    .metric-card { padding: 11px; }
+    .metric-val { font-size: 1.32rem; }
+    .topbar { padding: 8px 10px; }
+    .brand { font-size: 0.98rem; }
+    button, .btn { padding: 6px 10px; font-size: 0.84rem; }
+    .chart-box { height: 280px; }
+    #toast { left: 12px; right: 12px; bottom: 14px; max-width: none; text-align: center; }
+  }
+  .log-list { font-size: 0.84rem; color: var(--muted); max-height: 220px; overflow-y: auto; }
+  .log-item { padding: 5px 0; border-bottom: 1px dashed var(--border); overflow-wrap: anywhere; }
+  #toast {
+    position: fixed; bottom: 20px; right: 20px; max-width: min(440px, calc(100vw - 32px));
+    background: #0f172a; color: #fff; padding: 10px 16px; border-radius: 8px; font-size: 0.9rem;
+    display: none; z-index: 99; box-shadow: 0 6px 18px rgba(0,0,0,0.25); word-break: break-word;
+  }
+
+/* === 系統能源流向狀態圖 === */
+.flow-panel {
+  margin-bottom: 16px;
+  padding: 16px;
+}
+.flow-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.flow-wrap {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  overflow-x: auto;
+}
+.flow-svg {
+  width: 100%;
+  max-width: 860px;
+  height: auto;
+  font-family: system-ui, -apple-system, "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+  user-select: none;
+}
+.flow-card {
+  fill: var(--bg, #0f172a);
+  stroke: var(--border, #334155);
+  stroke-width: 1.5;
+  rx: 14;
+}
+.flow-card-center {
+  fill: var(--bg, #0f172a);
+  stroke: #3b82f6;
+  stroke-width: 2;
+  rx: 16;
+}
+.flow-title {
+  fill: var(--muted, #94a3b8);
+  font-size: 14px;
+  font-weight: 600;
+}
+.flow-val {
+  fill: var(--text, #f8fafc);
+  font-size: 21px;
+  font-weight: 700;
+}
+.flow-sub {
+  fill: var(--muted, #94a3b8);
+  font-size: 13px;
+  font-weight: 500;
+}
+.flow-track {
+  fill: none;
+  stroke: rgba(148, 163, 184, 0.25);
+  stroke-width: 4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.flow-line {
+  fill: none;
+  stroke-width: 4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 10 10;
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}
+.flow-line.active-fwd {
+  opacity: 1;
+  animation: solarFlowFwd 0.9s linear infinite;
+}
+.flow-line.active-rev {
+  opacity: 1;
+  animation: solarFlowRev 0.9s linear infinite;
+}
+@keyframes solarFlowFwd {
+  from { stroke-dashoffset: 20; }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes solarFlowRev {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: 20; }
+}
+
+
+/* === 削峰排程表單對齊與時間輸入框樣式 === */
+#peakShavePanel .form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 18px;
+  align-items: start;
+}
+@media (max-width: 720px) {
+  #peakShavePanel .form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+#peakShavePanel .field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+#peakShavePanel input[type="time"] {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 42px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border, #334155);
+  background: var(--bg, #0f172a);
+  color: var(--text, #f8fafc);
+  font-size: 0.95rem;
+  font-family: inherit;
+  color-scheme: dark;
+}
+body.light-mode #peakShavePanel input[type="time"],
+[data-theme="light"] #peakShavePanel input[type="time"] {
+  color-scheme: light;
+}
+
+</style>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2214%22%20fill%3D%22%230f172a%22/%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2219%22%20r%3D%228%22%20fill%3D%22%23f59e0b%22/%3E%3Cpath%20d%3D%22M32%205v4M18%2019h-4M50%2019h-4M22%209l3%203M42%209l-3%203%22%20stroke%3D%22%23f59e0b%22%20stroke-width%3D%223.5%22%20stroke-linecap%3D%22round%22/%3E%3Cpath%20d%3D%22M14%2034h36l6%2021H8l6-21z%22%20fill%3D%22%231d4ed8%22%20stroke%3D%22%2338bdf8%22%20stroke-width%3D%223%22%20stroke-linejoin%3D%22round%22/%3E%3Cpath%20d%3D%22M26%2034l-2%2021M38%2034l2%2021M11%2044.5h42%22%20stroke%3D%22%2338bdf8%22%20stroke-width%3D%222.5%22/%3E%3C/svg%3E">
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand">
+    <svg class="solar-brand-icon" viewBox="0 0 24 24" width="24" height="24" style="vertical-align:-4px;margin-right:8px;flex-shrink:0;" aria-hidden="true"><circle cx="12" cy="6.5" r="3" fill="#f59e0b"/><path d="M12 1.5v1.6M6.5 6.5H4.9M19.1 6.5h-1.6M8.1 2.9l1.1 1.1M15.9 2.9l-1.1 1.1" stroke="#f59e0b" stroke-width="1.6" stroke-linecap="round"/><path d="M4.5 13h15l2 8h-19l2-8z" fill="#1e3a8a" stroke="#38bdf8" stroke-width="1.5" stroke-linejoin="round"/><path d="M9.5 13l-1 8M14.5 13l1 8M3.7 17h16.6" stroke="#38bdf8" stroke-width="1.2"/></svg>太陽能監控系統
+    <span id="onlineBadge" class="badge badge-danger">等待連線</span>
+    <span id="modeBadge" class="badge badge-danger">充電模式:未知</span>
+  </div>
+  <div class="actions">
+    <span id="lastTime" style="font-size:0.8rem;color:var(--muted);">--</span>
+    <button onclick="manualPoll()">🔄 立即刷新</button>
+    <button id="themeBtn" onclick="toggleTheme()">🌙</button>
+    <a class="btn" href="/logout">登出 ({{ username }})</a>
+  </div>
+</div>
+
+<div class="container">
+  <div id="alertBanner"></div>
+
+  <div class="tabs">
+    <button class="tab-btn active" onclick="switchTab('dash', this)">📊 系統儀表板</button>
+    <button class="tab-btn" onclick="switchTab('hist', this)">📈 30 天歷史曲線</button>
+    <button class="tab-btn" onclick="switchTab('tou', this)">⚡ 削峰填谷</button>
+    <button class="tab-btn" onclick="switchTab('params', this)">🎛️ 逆變器參數設定</button>
+    <button class="tab-btn" onclick="switchTab('sys', this)">⚙️ 帳號與系統設定</button>
+  </div>
+
+  <!-- 分頁 1：儀表板 -->
+  <div id="tab-dash" class="tab-pane active">
+
+  <div class="panel flow-panel" id="systemFlowPanel">
+    <div class="flow-header">
+      <h3 style="margin:0;">⚡ 目前系統能源流向狀態圖</h3>
+      <span id="flowUpdatedText" style="font-size:0.84rem;color:var(--muted);">即時同步中...</span>
+    </div>
+    <div class="flow-wrap">
+      <svg class="flow-svg" viewBox="0 0 860 360" xmlns="http://www.w3.org/2000/svg">
+        <!-- 底層靜態軌道 -->
+        <path class="flow-track" d="M 235 85 L 320 85 L 320 155 L 340 155" />
+        <path class="flow-track" d="M 625 85 L 540 85 L 540 155 L 520 155" />
+        <path class="flow-track" d="M 340 205 L 320 205 L 320 275 L 235 275" />
+        <path class="flow-track" d="M 520 205 L 540 205 L 540 275 L 625 275" />
+
+        <!-- 動態流水線：太陽能 -> 逆變器 -->
+        <path id="linePv" class="flow-line" stroke="#10b981" d="M 235 85 L 320 85 L 320 155 L 340 155" />
+        <!-- 動態流水線：市電 -> 逆變器 -->
+        <path id="lineGrid" class="flow-line" stroke="#f59e0b" d="M 625 85 L 540 85 L 540 155 L 520 155" />
+        <!-- 動態流水線：逆變器 -> 家庭負載 -->
+        <path id="lineLoad" class="flow-line" stroke="#38bdf8" d="M 340 205 L 320 205 L 320 275 L 235 275" />
+        <!-- 動態流水線：逆變器 <-> 儲能電池 -->
+        <path id="lineBatt" class="flow-line" stroke="#22c55e" d="M 520 205 L 540 205 L 540 275 L 625 275" />
+
+        <!-- 節點 1：太陽能板 (左上) -->
+        <g transform="translate(10, 25)">
+          <rect class="flow-card" width="225" height="120" />
+          <rect x="14" y="20" width="42" height="34" rx="4" fill="#0ea5e9" fill-opacity="0.18" stroke="#38bdf8" stroke-width="2" />
+          <line x1="14" y1="37" x2="56" y2="37" stroke="#38bdf8" stroke-width="1.5" />
+          <line x1="28" y1="20" x2="28" y2="54" stroke="#38bdf8" stroke-width="1.5" />
+          <line x1="42" y1="20" x2="42" y2="54" stroke="#38bdf8" stroke-width="1.5" />
+          <text x="68" y="34" class="flow-title">太陽能板</text>
+          <text id="flowPvStatus" x="68" y="54" class="flow-sub" style="fill:#10b981;">待命</text>
+          <text id="flowPvVolt" x="16" y="88" class="flow-val">-- V</text>
+          <text id="flowPvPower" x="16" y="108" class="flow-sub">功率：-- W</text>
+        </g>
+
+        <!-- 節點 2：市電輸入 (右上) -->
+        <g transform="translate(625, 25)">
+          <rect class="flow-card" width="225" height="120" />
+          <path d="M 34 18 L 20 54 M 34 18 L 48 54 M 25 34 L 43 34 M 22 45 L 46 45" stroke="#f59e0b" stroke-width="2" fill="none" stroke-linecap="round" />
+          <text x="62" y="34" class="flow-title">市電輸入</text>
+          <text id="flowGridStatus" x="62" y="54" class="flow-sub" style="fill:#f59e0b;font-size:12.5px;">待機</text>
+          <text id="flowGridVolt" x="16" y="88" class="flow-val">-- V</text>
+          <text id="flowGridFreq" x="16" y="108" class="flow-sub">頻率：-- Hz</text>
+        </g>
+
+        <!-- 節點 3：逆變器 (中央) -->
+        <g transform="translate(340, 115)">
+          <rect class="flow-card-center" width="180" height="130" />
+          <rect x="74" y="16" width="32" height="22" rx="4" fill="#3b82f6" fill-opacity="0.2" stroke="#60a5fa" stroke-width="2" />
+          <circle cx="90" cy="27" r="3.5" fill="#60a5fa" />
+          <text x="90" y="58" text-anchor="middle" class="flow-title">逆變器</text>
+          <text id="flowInvMode" x="90" y="88" text-anchor="middle" class="flow-val" style="font-size:17px;fill:#60a5fa;">PV 模式</text>
+          <text id="flowInvTemp" x="90" y="114" text-anchor="middle" class="flow-sub">機溫：-- °C</text>
+        </g>
+
+        <!-- 節點 4：家庭負載 (左下) -->
+        <g transform="translate(10, 215)">
+          <rect class="flow-card" width="225" height="120" />
+          <path d="M 16 38 L 34 22 L 52 38 M 21 36 L 21 54 L 47 54 L 47 36" stroke="#38bdf8" stroke-width="2" fill="none" stroke-linejoin="round" />
+          <text x="64" y="34" class="flow-title">家庭負載</text>
+          <text id="flowLoadVolt" x="64" y="54" class="flow-sub" style="fill:#38bdf8;">輸出：-- V</text>
+          <text id="flowLoadPct" x="16" y="88" class="flow-val">-- %</text>
+          <text id="flowLoadW" x="16" y="108" class="flow-sub" style="font-size:12px;">估算功率：-- W</text>
+        </g>
+
+        <!-- 節點 5：儲能電池 (右下) -->
+        <g transform="translate(625, 215)">
+          <rect class="flow-card" width="225" height="120" />
+          <!-- 電池外框與動態電量條 -->
+          <rect x="20" y="18" width="26" height="38" rx="4" fill="none" stroke="#22c55e" stroke-width="2" />
+          <rect x="27" y="14" width="12" height="4" rx="1" fill="#22c55e" />
+          <rect id="flowBattBar" x="23" y="21" width="20" height="32" rx="2" fill="#22c55e" fill-opacity="0.75" />
+          <text x="58" y="34" class="flow-title">儲能電池</text>
+          <text id="flowBattState" x="58" y="54" class="flow-sub" style="fill:#22c55e;font-size:12px;">待機</text>
+          <text id="flowBattSoc" x="16" y="88" class="flow-val">-- %</text>
+          <text id="flowBattVolt" x="16" y="108" class="flow-sub">電壓：-- V</text>
+        </g>
+      </svg>
+    </div>
+  </div>
+
+    <div class="quick-bar">
+      <div>
+        <div style="font-weight:700;font-size:0.95rem;">智慧供電狀態：<span id="dashSmartStatus">讀取中...</span></div>
+        <div style="font-size:0.82rem;color:var(--muted);margin-top:3px;">時間排程：<span id="schedReason">讀取中...</span> ｜ 削峰放電：<span id="dashPeakStatus">--</span> ｜ 最後回覆：<span id="lastRpc">--</span></div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <select id="oneClickHours" style="padding:7px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);">
+          <option value="1">1 小時</option>
+          <option value="2" selected>2 小時</option>
+          <option value="4">4 小時</option>
+          <option value="0">持續直到取消</option>
+        </select>
+        <button class="btn-warn" onclick="oneClickCharge()">⚡ 一鍵充電 (市電)</button>
+        <button class="btn-ok" onclick="cancelOneClick()">☀️ 切回太陽能 / 排程</button>
+      </div>
+    </div>
+
+    <div class="grid" id="metricsGrid"></div>
+  </div>
+
+  <!-- 分頁 2：30 天歷史曲線 -->
+  <div id="tab-hist" class="tab-pane">
+    <div class="panel">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+        <h3 style="margin:0;">30 天歷史曲線（點擊下方指標開關顯示）</h3>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <button onclick="shiftDate(-1)" title="前一天">◀</button>
+          <input type="date" id="histDate" onchange="loadHistory('day')" style="padding:6px 8px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);">
+          <button onclick="shiftDate(1)" title="後一天">▶</button>
+          <button onclick="goToday(this)" class="range-btn btn-primary" id="btnDay">單日 (00:00-23:59)</button>
+          <button onclick="loadHistory('7d', this)" class="range-btn">7 天</button>
+          <button onclick="loadHistory('30d', this)" class="range-btn">30 天</button>
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.82rem;color:var(--muted);margin-left:6px;">
+            線條粗細
+            <input type="range" id="lineWidthSlider" min="0.4" max="3.0" step="0.1" value="0.8" oninput="updateLineWidth(this.value)" style="width:76px;accent-color:var(--primary);cursor:pointer;">
+            <span id="lineWidthVal" style="min-width:34px;font-weight:600;color:var(--text);">0.8px</span>
+          </label>
+        </div>
+      </div>
+      <div class="chip-wrap" id="metricChips"></div>
+      <div class="chart-box"><canvas id="histChart"></canvas></div>
+    </div>
+  </div>
+
+  <!-- 分頁 3：削峰填谷（尖峰放電＋離峰時間電價充電） -->
+  <div id="tab-tou" class="tab-pane">
+
+  <div class="panel" id="peakShaveOverview" style="margin-top:4px;border-left:4px solid var(--primary);">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+      <div>
+        <h3 style="margin:0;">⚡ 削峰填谷自動化控制總覽</h3>
+        <div style="font-size:0.84rem;color:var(--muted);margin-top:4px;">
+          離峰時段自動切換 <code>UTI</code> 並以市電補滿電池（填谷）；尖峰時段自動切換 <code>SBU</code> 由電池供電（削峰）；無論待機或尖峰，一旦低於 50% DoD 或電壓門檻立即切回 <code>UTI</code> 市電旁路止血並讓太陽能專心回充，保護鉛酸電池壽命。
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <span id="touWorkModeBadge" class="badge badge-primary">工作模式：--</span>
+        <span id="touChargeModeBadge" class="badge badge-ok">充電模式：--</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel" id="smartSupplyPanel" style="margin-top:14px;border-left:4px solid var(--ok);">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+      <div>
+        <h3 style="margin:0;">🧠 智慧供電模式（由系統自動切換 [02] UTI ↔ SOL，不浪費電池）</h3>
+        <div id="smartSupplyLiveStatus" style="font-size:0.86rem;color:var(--ok);margin-top:4px;">目前狀態：讀取中...</div>
+      </div>
+      <button type="button" class="btn-ok" onclick="saveSmartSupplySettings()">💾 儲存智慧供電設定</button>
+    </div>
+    <p style="font-size:0.84rem;color:var(--muted);margin-top:0;">
+      太陽能不足、無日照、或負載超出太陽能供電能力時，由系統自動切為 <code>UTI（市電優先）</code> 改走市電供電、讓太陽能專心幫電池充電；等日照充足再自動切回 <code>SOL（太陽能優先）</code> 吃免費太陽能，避免白白抽乾電池。
+    </p>
+    <div class="form-grid">
+      <div class="field">
+        <label>智慧供電自動切換開關</label>
+        <select id="cfg_smart_supply_enabled">
+          <option value="1">開啟（推薦：保護鉛酸電池）</option>
+          <option value="0">關閉（交由逆變器自行運作）</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>電池最低保護 SOC (%)（低於即強制切 UTI）</label>
+        <input type="number" id="cfg_smart_min_soc" min="20" max="90" step="5" value="60">
+      </div>
+      <div class="field">
+        <label>切換太陽能供電最低 PV 功率 (W)</label>
+        <input type="number" id="cfg_smart_min_pv_w" min="100" max="2000" step="50" value="300">
+      </div>
+      <div class="field">
+        <label>允許電池補貼上限 (W)（超過即切 UTI 走市電）</label>
+        <input type="number" id="cfg_smart_max_disch_w" min="50" max="1500" step="50" value="250">
+      </div>
+      <div class="field">
+        <label>防抖動冷卻時間 (秒)（避免陰晴交界頻繁切換）</label>
+        <input type="number" id="cfg_smart_hold_sec" min="60" max="900" step="30" value="180">
+      </div>
+    </div>
+  </div>
+
+  <div class="panel" id="peakShavePanel" style="margin-top:14px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+      <div>
+        <h3 style="margin:0;">🔋 削峰放電設定（尖峰時段電池供電 · SBU）</h3>
+        <div id="peakShaveLiveStatus" style="font-size:0.86rem;color:#38bdf8;margin-top:4px;">目前狀態：讀取中...</div>
+      </div>
+      <button type="button" class="btn-primary" onclick="savePeakShaveSettings()">💾 儲存削峰設定</button>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label>削峰放電開關</label>
+        <select id="cfg_peak_shave_enabled">
+          <option value="1">開啟</option>
+          <option value="0">關閉</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>削峰訊息推播（ntfy）</label>
+        <select id="cfg_peak_shave_notify">
+          <option value="1">開啟（啟動／結束／保護時推播）</option>
+          <option value="0">關閉（僅寫入系統紀錄）</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>電池供電開始時間</label>
+        <input type="time" id="cfg_peak_shave_start" value="16:00">
+      </div>
+      <div class="field">
+        <label>電池供電結束時間</label>
+        <input type="time" id="cfg_peak_shave_end" value="22:00">
+      </div>
+      <div class="field">
+        <label>最低推估 SOC 保護 (%)（鉛酸建議 50%）</label>
+        <input type="number" id="cfg_peak_shave_min_soc" min="20" max="90" step="1" value="50">
+      </div>
+      <div class="field">
+        <label>最低電池電壓保護 (12V 基準，×4 = 48V 系統，建議 12.0V)</label>
+        <input type="number" id="cfg_peak_shave_min_volt_12v" min="10.5" max="13.0" step="0.1" value="12.0" oninput="updatePeakVoltHint()">
+        <small id="peakVolt48Hint" style="color:var(--muted);">對應 48V 系統保護門檻：48.0 V（任一門檻達成即停止放電）</small>
+      </div>
+    </div>
+  </div>
+
+    <div class="panel">
+      <h3>⚡ 填谷充電設定（台灣兩段式時間電價離峰補電 · 01/03）</h3>
+      <p style="font-size:0.86rem;color:var(--muted);margin-top:0;">
+        離峰充電時段自動切換為「只用市電 (01)」，其餘尖峰時段切換為「只用太陽能 (03)」。支援跨午夜（如 <code>22:30-07:30</code>）與多時段逗號分隔（如 <code>00:00-06:00,11:00-14:00</code>）。
+      </p>
+      <label class="check-row"><input type="checkbox" id="schedule_enabled"> 啟用自動時間電價排程</label>
+      <div class="form-grid" style="margin-top:12px;">
+        <div class="field">
+          <label>夏月平日離峰充電時段（6/1 ～ 9/30）</label>
+          <input type="text" id="summer_windows" placeholder="例如 00:00-09:00 或 22:30-07:30">
+        </div>
+        <div class="field">
+          <label>非夏月平日離峰充電時段（10/1 ～ 5/31）</label>
+          <input type="text" id="nonsummer_windows" placeholder="例如 00:00-06:00,11:00-14:00">
+        </div>
+      </div>
+      <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" onclick="applyPreset('simple')">套用台電「簡易型二段式」預設</button>
+        <button type="button" onclick="applyPreset('std')">套用台電「標準型二段式」預設</button>
+      </div>
+
+      <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;">
+      <h3>🗓️ 假日模式設定</h3>
+      <label class="check-row"><input type="checkbox" id="weekend_is_holiday"> 週六、週日自動套用假日模式</label>
+      <label class="check-row"><input type="checkbox" id="manual_holiday_mode"> 手動強制開啟假日模式（國定假日 / 連假用）</label>
+      <label class="check-row"><input type="checkbox" id="holiday_all_day_charge"> 假日全天離峰皆允許市電充電（不勾則依下方假日自訂時段）</label>
+      <div class="field" style="max-width:360px;margin-top:8px;">
+        <label>假日自訂充電時段</label>
+        <input type="text" id="holiday_windows" placeholder="00:00-23:59">
+      </div>
+
+      <div style="margin-top:16px;">
+        <button class="btn-primary" onclick="saveScheduleSettings()">💾 儲存排程設定</button>
+      </div>
+    </div>
+
+    <div class="panel" id="touStatsPanel">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+        <div>
+          <h3 style="margin:0;">💰 削峰填谷電費紀錄與划算度分析（近 30 天）</h3>
+          <div id="touVerdict" style="font-size:0.84rem;color:var(--warn);margin-top:4px;line-height:1.45;">分析載入中...</div>
+        </div>
+        <button type="button" onclick="loadTouStats()">🔄 重新計算</button>
+      </div>
+      <div class="grid" id="touKpiGrid" style="margin-bottom:14px;"></div>
+      <details style="margin-bottom:14px;border:1px solid var(--border);border-radius:10px;padding:10px 12px;">
+        <summary style="cursor:pointer;font-weight:600;font-size:0.9rem;">⚙️ 電價與電池折舊參數設定（預設台電簡易型二段式）</summary>
+        <div class="form-grid" style="margin-top:10px;">
+          <div class="field"><label>夏月尖峰電價 (元/度)</label><input type="number" step="0.01" id="tariff_summer_peak"></div>
+          <div class="field"><label>夏月離峰電價 (元/度)</label><input type="number" step="0.01" id="tariff_summer_offpeak"></div>
+          <div class="field"><label>非夏月尖峰電價 (元/度)</label><input type="number" step="0.01" id="tariff_nonsummer_peak"></div>
+          <div class="field"><label>非夏月離峰電價 (元/度)</label><input type="number" step="0.01" id="tariff_nonsummer_offpeak"></div>
+          <div class="field"><label>整組電池成本 (元，如 4 顆 100Ah 鉛酸)</label><input type="number" step="500" id="batt_pack_cost_ntd"></div>
+          <div class="field"><label>50% DoD 預估循環壽命 (次)</label><input type="number" step="50" id="batt_cycle_life"></div>
+        </div>
+        <button type="button" class="btn-primary" style="margin-top:10px;" onclick="saveTariffSettings()">💾 儲存電價與成本參數</button>
+      </details>
+      <div style="overflow-x:auto;-webkit-overflow-scrolling:touch;">
+        <table style="width:100%;border-collapse:collapse;font-size:0.83rem;min-width:560px;">
+          <thead>
+            <tr style="border-bottom:1px solid var(--border);color:var(--muted);text-align:left;">
+              <th style="padding:7px 6px;">類型</th>
+              <th style="padding:7px 6px;">時段</th>
+              <th style="padding:7px 6px;">耗時</th>
+              <th style="padding:7px 6px;">度數 (kWh)</th>
+              <th style="padding:7px 6px;">電價 (元/度)</th>
+              <th style="padding:7px 6px;">電費 / 省下</th>
+              <th style="padding:7px 6px;">SOC 變化</th>
+            </tr>
+          </thead>
+          <tbody id="touSessionsBody"><tr><td colspan="7" style="padding:10px;color:var(--muted);">載入中...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h3>📝 近期排程與控制紀錄</h3>
+      <div class="log-list" id="logList">尚無紀錄</div>
+    </div>
+  </div>
+
+  
+  <!-- 分頁：逆變器參數設定 -->
+  <div id="tab-params" class="tab-pane">
+    <div class="panel">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+        <div>
+          <h3 style="margin:0;">🎛️ 逆變器參數設定（免原廠 App）</h3>
+          <div style="font-size:0.84rem;color:var(--muted);margin-top:4px;">
+            <span class="badge badge-ok">可遠端寫入</span> 全部參數 <code>[00]~[31]</code>、<code>[ECO]</code> 均支援即時同步並透過 MQTT <code>CSIPAM</code> 下發逆變器（寫入後約 5~12 秒自動同步回報；請勿隨意更改 <code>[20] 波特率</code> 以免中斷通訊）。
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn-primary" onclick="saveInverterParams()">💾 儲存全部參數</button>
+          <button class="btn-warn" onclick="resetDefaultInverterParams()">↺ 恢復預設值</button>
+        </div>
+      </div>
+      <div class="form-grid" id="inverterParamsGrid"></div>
+    </div>
+  </div>
+
+  <!-- 分頁 4：帳號與系統設定 -->
+  <div id="tab-sys" class="tab-pane">
+
+  <div class="panel" id="ntfySettingsPanel" style="margin-bottom:16px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+      <div>
+        <h3 style="margin:0;">📱 即時故障推播設定 (ntfy)</h3>
+        <div style="font-size:0.84rem;color:var(--muted);margin-top:4px;">發生離線、低電壓或高溫異常時立即推送至手機，異常解除也會補發通知。</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="btn-primary" onclick="saveNtfySettings()">💾 儲存推播設定</button>
+        <button type="button" class="btn-warn" onclick="testNtfyPush()">🔔 一鍵測試推播</button>
+      </div>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label>故障推播開關</label>
+        <select id="cfg_ntfy_enabled">
+          <option value="1">開啟</option>
+          <option value="0">關閉</option>
+        </select>
+      </div>
+      <div class="field field-wide">
+        <label>ntfy 推播網址（例：https://ntfy.sh/你的私密主題）</label>
+        <input type="text" id="cfg_ntfy_url" placeholder="https://ntfy.sh/gplx63k_your_secret_topic">
+      </div>
+    </div>
+  </div>
+
+    <div class="panel">
+      <h3>🔐 修改登入密碼</h3>
+      <div class="form-grid">
+        <div class="field"><label>原密碼</label><input type="password" id="old_pw"></div>
+        <div class="field"><label>新密碼（至少 8 碼）</label><input type="password" id="new_pw"></div>
+      </div>
+      <button class="btn-primary" style="margin-top:12px;" onclick="changePassword()">更新密碼</button>
+    </div>
+
+    <div class="panel">
+      <h3>📧 註冊 Email 與 SMTP 寄信設定（忘記密碼自動寄送新密碼用）</h3>
+      <div class="form-grid">
+        <div class="field"><label>管理者註冊 Email</label><input type="email" id="user_email"></div>
+        <div class="field"><label>SMTP 主機（Gmail 為 smtp.gmail.com）</label><input type="text" id="smtp_host"></div>
+        <div class="field"><label>SMTP Port（SSL 用 465 / TLS 用 587）</label><input type="number" id="smtp_port"></div>
+        <div class="field"><label>連線加密</label>
+          <select id="smtp_use_ssl"><option value="1">SSL (465)</option><option value="0">STARTTLS (587)</option></select>
+        </div>
+        <div class="field"><label>SMTP 帳號（寄件信箱）</label><input type="text" id="smtp_user"></div>
+        <div class="field"><label>SMTP 密碼 / Gmail 應用程式密碼（留空不變更）</label><input type="password" id="smtp_pass" placeholder="已設定則留空"></div>
+      </div>
+
+      <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;">
+      <h3>🚨 系統故障告警門檻</h3>
+      <div class="form-grid">
+        <div class="field"><label>離線超時秒數</label><input type="number" id="alert_offline_sec"></div>
+        <div class="field"><label>電池低電壓門檻 (V)</label><input type="number" step="0.1" id="alert_batt_low_v"></div>
+        <div class="field"><label>機器高溫門檻 (°C)</label><input type="number" id="alert_inv_temp"></div>
+        <div class="field"><label>控制器高溫門檻 (°C)</label><input type="number" id="alert_ctrl_temp"></div>
+      </div>
+      <button class="btn-primary" style="margin-top:14px;" onclick="saveSysSettings()">💾 儲存系統設定</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const METRICS = [
+{ key: "grid_voltage", label: "輸入電壓", unit: "V", color: "#2563eb" },
+{ key: "grid_freq", label: "輸入頻率", unit: "Hz", color: "#93c5fd" },
+{ key: "output_voltage", label: "輸出電壓", unit: "V", color: "#16a34a" },
+{ key: "output_freq", label: "輸出頻率", unit: "Hz", color: "#86efac" },
+{ key: "battery_voltage", label: "電池電壓", unit: "V", color: "#f59e0b" },
+{ key: "battery_soc", label: "電池容量", unit: "%", color: "#fde047" },
+{ key: "usable_kwh", label: "可用剩餘電量 (50%DoD)", unit: "kWh", color: "#a3e635" },
+{ key: "inv_charge_current", label: "逆變器充電電流", unit: "A", color: "#7c3aed" },
+{ key: "ctrl_charge_current", label: "控制器充電電流", unit: "A", color: "#d8b4fe" },
+{ key: "load_percent", label: "負載百分比", unit: "%", color: "#ef4444" },
+{ key: "inv_temp", label: "機器溫度", unit: "°C", color: "#f97316" },
+{ key: "ctrl_temp", label: "控制器溫度", unit: "°C", color: "#ec4899" },
+{ key: "pv_voltage", label: "太陽能板電壓", unit: "V", color: "#0284c7" },
+{ key: "pv_current", label: "太陽能板電流", unit: "A", color: "#22d3ee" },
+{ key: "pv_power", label: "太陽能板功率", unit: "W", color: "#14b8a6" },
+{ key: "est_output_w", label: "估算輸出功率", unit: "W", color: "#f43f5e" },
+{ key: "mppt_eff", label: "MPPT 充電效率", unit: "%", color: "#10b981" },
+{ key: "est_rem_hours", label: "推估剩餘可用時數", unit: "h", color: "#eab308" }
+];
+
+const DEFAULT_VISIBLE = ["battery_voltage", "battery_soc", "pv_power", "load_percent"];
+let visibleMetrics = JSON.parse(localStorage.getItem("solar_visible_metrics") || "null") || DEFAULT_VISIBLE;
+let currentRange = "day";
+let cachedMode = "day";
+let chartInstance = null;
+let chartLineWidth = parseFloat(localStorage.getItem("solar_line_width") || "0.8");
+function initLineWidthControl() {
+  const s = document.getElementById("lineWidthSlider");
+  const v = document.getElementById("lineWidthVal");
+  if (s) s.value = chartLineWidth.toFixed(1);
+  if (v) v.textContent = chartLineWidth.toFixed(1) + "px";
+}
+function updateLineWidth(val) {
+  chartLineWidth = parseFloat(val) || 0.8;
+  localStorage.setItem("solar_line_width", String(chartLineWidth));
+  const v = document.getElementById("lineWidthVal");
+  if (v) v.textContent = chartLineWidth.toFixed(1) + "px";
+  if (chartInstance) {
+    chartInstance.data.datasets.forEach(ds => { ds.borderWidth = chartLineWidth; });
+    chartInstance.update("none");
+  }
+}
+window.addEventListener("DOMContentLoaded", initLineWidthControl);
+
+let cachedHistory = null;
+
+function escHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+// 自動於同源寫入請求附加 X-CSRF-Token
+(function() {
+  const _origFetch = window.fetch.bind(window);
+  window.fetch = function(input, init) {
+    init = init || {};
+    const method = String(init.method || "GET").toUpperCase();
+    const urlStr = typeof input === "string" ? input : (input && input.url ? input.url : "");
+    const isSameOrigin = urlStr.startsWith("/") || urlStr.startsWith(location.origin);
+    if (isSameOrigin && ["POST", "PUT", "DELETE", "PATCH"].includes(method)) {
+      const tok = document.querySelector('meta[name="csrf-token"]')?.content || "";
+      if (tok) {
+        const hdrs = new Headers(init.headers || {});
+        if (!hdrs.has("X-CSRF-Token")) hdrs.set("X-CSRF-Token", tok);
+        init = Object.assign({}, init, { headers: hdrs });
+      }
+    }
+    return _origFetch(input, init);
+  };
+})();
+
+// 主題切換與記憶
+function applyTheme(t) {
+  document.documentElement.setAttribute("data-theme", t);
+  document.getElementById("themeBtn").textContent = t === "dark" ? "☀️ 明亮" : "🌙 暗黑";
+  localStorage.setItem("solar_theme", t);
+  if (chartInstance) renderChart();
+}
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute("data-theme");
+  applyTheme(cur === "dark" ? "light" : "dark");
+}
+applyTheme(localStorage.getItem("solar_theme") || "dark");
+
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg; el.style.display = "block";
+  clearTimeout(window._t); window._t = setTimeout(() => el.style.display = "none", 3000);
+}
+
+function switchTab(id, btn) {
+  document.querySelectorAll(".tab-pane").forEach(p => p.classList.remove("active"));
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+  document.getElementById("tab-" + id).classList.add("active");
+  btn.classList.add("active");
+  if (id === "hist") loadHistory(currentRange);
+  if (id === "tou") loadTouStats();
+}
+
+// 初始化 14 張儀表板卡片與歷史曲線開關
+function initUI() {
+  const grid = document.getElementById("metricsGrid");
+  grid.innerHTML = METRICS.map(m => `
+    <div class="metric-card">
+      <div class="metric-label">${m.label}</div>
+      <div class="metric-val" id="val_${m.key}">--<span class="metric-unit">${m.unit}</span></div>
+    </div>
+  `).join("");
+
+  const chips = document.getElementById("metricChips");
+  chips.innerHTML = METRICS.map(m => {
+    const act = visibleMetrics.includes(m.key) ? "active" : "";
+    return `<div class="chip ${act}" id="chip_${m.key}" onclick="toggleMetric('${m.key}')">
+      <span class="dot" style="background:${m.color}"></span>${m.label} (${m.unit})
+    </div>`;
+  }).join("");
+}
+
+function toggleMetric(key) {
+  if (visibleMetrics.includes(key)) visibleMetrics = visibleMetrics.filter(k => k !== key);
+  else visibleMetrics.push(key);
+  localStorage.setItem("solar_visible_metrics", JSON.stringify(visibleMetrics));
+  document.getElementById("chip_" + key).classList.toggle("active", visibleMetrics.includes(key));
+  renderChart();
+}
+
+async function fetchStatus() {
+  try {
+    const res = await fetch("/api/status");
+    if (res.status === 401) { location.href = "/login"; return; }
+    const j = await res.json();
+    const d = j.data;
+
+    METRICS.forEach(m => {
+      const el = document.getElementById("val_" + m.key);
+      if (el) el.innerHTML = `${d[m.key]}<span class="metric-unit">${m.unit}</span>`;
+    });
+
+    document.getElementById("lastTime").textContent = "更新：" + d.time_str;
+    const modeBadge = document.getElementById("modeBadge");
+    if (d.charge_mode_code === 1) {
+      modeBadge.className = "badge badge-orange";
+      modeBadge.textContent = "充電模式:使用市電";
+    } else if (d.charge_mode_code === 3) {
+      modeBadge.className = "badge badge-ok";
+      modeBadge.textContent = "充電模式:使用太陽能";
+    } else {
+      modeBadge.className = "badge badge-danger";
+      modeBadge.textContent = "充電模式:" + (d.charge_mode || "未知");
+    }
+    document.getElementById("schedReason").textContent = j.schedule_status.reason;
+    document.getElementById("lastRpc").textContent = d.last_rpc_reply ? `${d.last_rpc_reply} (${d.last_rpc_time})` : "無";
+
+    const hasDanger = j.alerts.some(a => a.level === "danger");
+    const onlineBadge = document.getElementById("onlineBadge");
+    if (d.timestamp > 0 && !hasDanger) {
+      onlineBadge.className = "badge badge-ok"; onlineBadge.textContent = "系統正常";
+    } else {
+      onlineBadge.className = "badge badge-danger"; onlineBadge.textContent = hasDanger ? "異常告警" : "等待連線";
+    }
+
+    const banner = document.getElementById("alertBanner");
+    if (j.alerts.length > 0) {
+      banner.style.display = "block";
+      banner.innerHTML = j.alerts.map(a => `<div class="alert-item ${escHtml(a.level)}">⚠️ ${escHtml(a.msg)}</div>`).join("");
+    } else {
+      banner.style.display = "none";
+    }
+
+    const logs = j.logs || [];
+    document.getElementById("logList").innerHTML = logs.length
+      ? logs.map(l => `<div class="log-item">[${escHtml(l.time_str)}] <b>${escHtml(l.source)}</b>：${escHtml(l.message)}</div>`).join("")
+      : "尚無紀錄";
+
+    if (typeof renderSystemFlow === "function") renderSystemFlow(d);
+    const peakEl = document.getElementById("peakShaveLiveStatus");
+    const dashPeakEl = document.getElementById("dashPeakStatus");
+    if (j.peak_shave && j.peak_shave.text) {
+      if (peakEl) peakEl.textContent = "目前狀態：" + j.peak_shave.text;
+      if (dashPeakEl) dashPeakEl.textContent = j.peak_shave.text;
+    }
+    const smartEl = document.getElementById("smartSupplyLiveStatus");
+    const dashSmartEl = document.getElementById("dashSmartStatus");
+    if (j.smart_supply && j.smart_supply.text) {
+      if (smartEl) smartEl.textContent = "目前狀態：" + j.smart_supply.text;
+      if (dashSmartEl) dashSmartEl.textContent = j.smart_supply.text;
+    }
+    const wmBadge = document.getElementById("touWorkModeBadge");
+    if (wmBadge) wmBadge.textContent = "工作模式：" + (d.work_mode || "--");
+    const cmBadge = document.getElementById("touChargeModeBadge");
+    if (cmBadge) cmBadge.textContent = "充電模式：" + (d.charge_mode || "--");
+  } catch (e) {}
+}
+
+function formatDateInput(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function initDatePicker() {
+  const input = document.getElementById("histDate");
+  const today = new Date();
+  const minDay = new Date(today.getTime() - 29 * 86400000);
+  input.max = formatDateInput(today);
+  input.min = formatDateInput(minDay);
+  input.value = formatDateInput(today);
+}
+
+function shiftDate(delta) {
+  const input = document.getElementById("histDate");
+  const d = new Date(input.value + "T00:00:00");
+  d.setDate(d.getDate() + delta);
+  const nextStr = formatDateInput(d);
+  if (nextStr < input.min || nextStr > input.max) return;
+  input.value = nextStr;
+  loadHistory("day", document.getElementById("btnDay"));
+}
+
+function goToday(btn) {
+  document.getElementById("histDate").value = formatDateInput(new Date());
+  loadHistory("day", btn);
+}
+
+async function loadHistory(range, btn) {
+  currentRange = range;
+  document.querySelectorAll(".range-btn").forEach(b => b.classList.remove("btn-primary"));
+  if (btn) btn.classList.add("btn-primary");
+  else if (range === "day") document.getElementById("btnDay").classList.add("btn-primary");
+
+  let url = "/api/history?range=" + range;
+  if (range === "day") {
+    const dt = document.getElementById("histDate").value || formatDateInput(new Date());
+    url += "&date=" + encodeURIComponent(dt);
+  }
+  const res = await fetch(url);
+  const j = await res.json();
+  if (j.ok) {
+    cachedMode = j.mode || range;
+    cachedHistory = j.history;
+    renderChart();
+  }
+}
+
+function renderChart() {
+  if (!cachedHistory || !cachedHistory.series) return;
+  const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+  const gridColor = isDark ? "rgba(148,163,184,0.14)" : "rgba(15,23,42,0.08)";
+  const textColor = isDark ? "#cbd5e1" : "#334155";
+  const isDay = cachedMode === "day";
+
+  const activeMetrics = METRICS.filter(m => visibleMetrics.includes(m.key));
+  const hasPowerAxis = activeMetrics.some(m => m.unit === "W");
+  const hasTempAxis = activeMetrics.some(m => m.unit.indexOf("C") !== -1);
+  const hasMainYAxis = activeMetrics.some(m => m.unit !== "W" && m.unit.indexOf("C") === -1 && m.unit !== "kWh" && m.unit !== "h");
+  const hasSmallAxis = activeMetrics.some(m => m.unit === "kWh" || m.unit === "h");
+
+  const datasets = activeMetrics.map(m => {
+    let axisId = "y";
+    if (m.unit === "W") axisId = "y1";
+    else if (m.unit.indexOf("C") !== -1) axisId = "yTemp";
+    else if ((m.unit === "kWh" || m.unit === "h") && hasMainYAxis) axisId = "ySmall";
+
+    const rawArr = Array.isArray(cachedHistory.series[m.key]) ? cachedHistory.series[m.key] : [];
+    const normArr = rawArr.map(v => (v === undefined || v === null || Number.isNaN(Number(v))) ? null : Number(v));
+
+    return {
+      label: `${m.label} (${m.unit})`,
+      data: normArr,
+      yAxisID: axisId,
+      borderColor: m.color,
+      backgroundColor: m.color,
+      borderWidth: chartLineWidth,
+      pointRadius: 0,
+      pointHoverRadius: 4,
+      tension: 0.2,
+      spanGaps: isDay ? 10 : false
+    };
+  });
+
+  const dayTicks = new Set(["00:00", "05:00", "10:00", "15:00", "20:00", "23:59"]);
+  const xTicks = isDay
+    ? {
+        color: textColor,
+        autoSkip: false,
+        maxRotation: 0,
+        callback: function(val) {
+          const lbl = this.getLabelForValue(val);
+          return dayTicks.has(lbl) ? lbl : "";
+        }
+      }
+    : { color: textColor, maxTicksLimit: 10 };
+
+  if (chartInstance) chartInstance.destroy();
+  const ctx = document.getElementById("histChart").getContext("2d");
+  chartInstance = new Chart(ctx, {
+    type: "line",
+    data: { labels: cachedHistory.labels || [], datasets },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: "index", intersect: false },
+      plugins: { legend: { labels: { color: textColor, boxWidth: 14 } } },
+      scales: {
+        x: { ticks: xTicks, grid: { color: (ctx) => (isDay ? (ctx.tick && ctx.tick.label ? gridColor : "transparent") : gridColor) } },
+        y: {
+          type: "linear",
+          position: "left",
+          display: hasMainYAxis || !hasSmallAxis,
+          beginAtZero: false,
+          ticks: { color: textColor },
+          grid: { color: gridColor },
+          title: { display: true, text: hasMainYAxis ? "電壓 / 電流 / 百分比" : "電量 (kWh) / 時數 (h)", color: textColor }
+        },
+        ySmall: {
+          type: "linear",
+          position: "right",
+          display: hasSmallAxis && hasMainYAxis,
+          beginAtZero: true,
+          ticks: { color: "#a3e635" },
+          grid: { drawOnChartArea: false },
+          title: { display: hasSmallAxis && hasMainYAxis, text: "電量 (kWh) / 時數 (h)", color: "#a3e635" }
+        },
+        yTemp: {
+          type: "linear",
+          position: hasPowerAxis ? "left" : "right",
+          display: hasTempAxis,
+          suggestedMin: 20,
+          suggestedMax: 70,
+          ticks: { color: "#f97316" },
+          grid: { drawOnChartArea: false },
+          title: { display: hasTempAxis, text: "溫度 (°C)", color: "#f97316" }
+        },
+        y1: {
+          type: "linear",
+          position: "right",
+          display: hasPowerAxis,
+          beginAtZero: false,
+          ticks: { color: "#14b8a6" },
+          grid: { drawOnChartArea: false },
+          title: { display: hasPowerAxis, text: "功率 (W)", color: "#14b8a6" }
+        }
+      }
+    }
+  });
+}
+async function manualPoll() {
+  const res = await fetch("/api/control", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({action: "poll"}) });
+  const j = await res.json(); toast(j.message || "已發送");
+  setTimeout(fetchStatus, 1500);
+}
+async function oneClickCharge() {
+  const hours = document.getElementById("oneClickHours").value;
+  const res = await fetch("/api/control", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({action: "one_click_charge", hours}) });
+  const j = await res.json(); toast(j.message); fetchStatus();
+}
+async function cancelOneClick() {
+  const res = await fetch("/api/control", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({action: "cancel_one_click"}) });
+  const j = await res.json(); toast(j.message); fetchStatus();
+}
+
+function applyPreset(type) {
+  if (type === "simple") {
+    document.getElementById("summer_windows").value = "00:00-09:00";
+    document.getElementById("nonsummer_windows").value = "00:00-06:00,11:00-14:00";
+    toast("已套用台電簡易型二段式離峰時段（請按儲存）");
+  } else {
+    document.getElementById("summer_windows").value = "22:30-07:30";
+    document.getElementById("nonsummer_windows").value = "22:30-07:30";
+    toast("已套用台電標準型二段式離峰時段（請按儲存）");
+  }
+}
+
+async function loadSettings() {
+  const res = await fetch("/api/settings");
+  const j = await res.json();
+  if (!j.ok) return;
+  const s = j.settings;
+  document.getElementById("schedule_enabled").checked = s.schedule_enabled === "1";
+  document.getElementById("summer_windows").value = s.summer_windows;
+  document.getElementById("nonsummer_windows").value = s.nonsummer_windows;
+  document.getElementById("weekend_is_holiday").checked = s.weekend_is_holiday === "1";
+  document.getElementById("manual_holiday_mode").checked = s.manual_holiday_mode === "1";
+  document.getElementById("holiday_all_day_charge").checked = s.holiday_all_day_charge === "1";
+  document.getElementById("holiday_windows").value = s.holiday_windows;
+
+  document.getElementById("user_email").value = s.user_email || "";
+  document.getElementById("smtp_host").value = s.smtp_host;
+  document.getElementById("smtp_port").value = s.smtp_port;
+  document.getElementById("smtp_use_ssl").value = s.smtp_use_ssl;
+  document.getElementById("smtp_user").value = s.smtp_user;
+  document.getElementById("smtp_pass").placeholder = s.smtp_pass_set === "1" ? "（已設定，留空表示不修改）" : "請輸入應用程式密碼";
+  document.getElementById("alert_offline_sec").value = s.alert_offline_sec;
+  document.getElementById("alert_batt_low_v").value = s.alert_batt_low_v;
+  document.getElementById("alert_inv_temp").value = s.alert_inv_temp;
+  document.getElementById("alert_ctrl_temp").value = s.alert_ctrl_temp;
+  const tFields = ["tariff_summer_peak","tariff_summer_offpeak","tariff_nonsummer_peak","tariff_nonsummer_offpeak","batt_pack_cost_ntd","batt_cycle_life"];
+  tFields.forEach(k => { const el = document.getElementById(k); if (el && s[k] !== undefined) el.value = s[k]; });
+  const smMap = {
+    cfg_smart_supply_enabled: "smart_supply_enabled",
+    cfg_smart_min_soc: "smart_min_soc",
+    cfg_smart_min_pv_w: "smart_min_pv_w",
+    cfg_smart_max_disch_w: "smart_max_disch_w",
+    cfg_smart_hold_sec: "smart_hold_sec"
+  };
+  Object.entries(smMap).forEach(([id, k]) => { const el = document.getElementById(id); if (el && s[k] !== undefined) el.value = String(s[k]); });
+}
+
+async function saveSmartSupplySettings() {
+  const body = {
+    smart_supply_enabled: document.getElementById("cfg_smart_supply_enabled")?.value || "1",
+    smart_min_soc: document.getElementById("cfg_smart_min_soc")?.value || "60",
+    smart_min_pv_w: document.getElementById("cfg_smart_min_pv_w")?.value || "300",
+    smart_max_disch_w: document.getElementById("cfg_smart_max_disch_w")?.value || "250",
+    smart_hold_sec: document.getElementById("cfg_smart_hold_sec")?.value || "180"
+  };
+  const res = await fetch("/api/settings", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
+  const j = await res.json();
+  toast(j.message || "智慧供電設定已儲存");
+  fetchStatus();
+}
+
+async function saveTariffSettings() {
+  const keys = ["tariff_summer_peak","tariff_summer_offpeak","tariff_nonsummer_peak","tariff_nonsummer_offpeak","batt_pack_cost_ntd","batt_cycle_life"];
+  const body = {};
+  keys.forEach(k => { const el = document.getElementById(k); if (el) body[k] = el.value; });
+  const res = await fetch("/api/settings", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
+  const j = await res.json();
+  toast(j.message || "電價設定已儲存");
+  loadTouStats();
+}
+
+async function loadTouStats() {
+  try {
+    const res = await fetch("/api/tou_stats?days=30");
+    if (!res.ok) return;
+    const j = await res.json();
+    if (!j.ok) return;
+    const s = j.summary;
+    const vEl = document.getElementById("touVerdict");
+    if (vEl) vEl.textContent = s.verdict || "";
+    const kpi = document.getElementById("touKpiGrid");
+    if (kpi) {
+      kpi.innerHTML = [
+        { lbl: `填谷充電（${s.valley_fill_count} 次 / ${s.valley_fill_min} 分）`, val: `${s.valley_fill_kwh} kWh`, sub: `市電電費約 $${s.valley_fill_cost_ntd}` },
+        { lbl: `削峰放電（${s.peak_shave_count} 次 / ${s.peak_shave_min} 分）`, val: `${s.peak_shave_kwh} kWh`, sub: `省下電費約 $${s.peak_shave_saved_ntd}` },
+        { lbl: "太陽能總發電效益", val: `${s.pv_kwh} kWh`, sub: `約省下 $${s.pv_saved_ntd}` },
+        { lbl: "純電費淨結餘（省下−充電）", val: `${s.net_bill_delta_ntd >= 0 ? "+" : ""}$${s.net_bill_delta_ntd}`, sub: `電池折舊約 $${s.total_dep_cost_ntd}（$${s.dep_per_kwh_ntd}/度）` },
+        { lbl: "含電池折舊淨效益", val: `${s.net_with_dep_ntd >= 0 ? "+" : ""}$${s.net_with_dep_ntd}`, sub: `純市電套利 ${s.ns_spread_ntd}~${s.sm_spread_ntd} 元/度` }
+      ].map(c => `<div class="metric-card"><div class="metric-label">${c.lbl}</div><div class="metric-val" style="font-size:1.2rem;">${c.val}</div><div style="font-size:0.78rem;color:var(--muted);margin-top:4px;">${c.sub}</div></div>`).join("");
+    }
+    const tb = document.getElementById("touSessionsBody");
+    if (tb) {
+      const list = j.sessions || [];
+      tb.innerHTML = list.length ? list.map(it => {
+        const isVf = it.type === "valley_fill";
+        const tag = isVf
+          ? '<span class="badge badge-orange">填谷充電</span>'
+          : '<span class="badge badge-ok">削峰放電</span>';
+        const amt = isVf ? `<span style="color:var(--danger);">-$${escHtml(it.amount_ntd)}</span>` : `<span style="color:var(--ok);">+$${escHtml(it.amount_ntd)}</span>`;
+        return `<tr style="border-bottom:1px dashed var(--border);">
+          <td style="padding:7px 6px;">${tag}</td>
+          <td style="padding:7px 6px;white-space:nowrap;">${escHtml(it.start_str)} ~ ${escHtml((it.end_str || "").slice(6))}</td>
+          <td style="padding:7px 6px;">${escHtml(it.duration_min)} 分</td>
+          <td style="padding:7px 6px;">${escHtml(it.kwh)}</td>
+          <td style="padding:7px 6px;">$${escHtml(it.avg_rate)}</td>
+          <td style="padding:7px 6px;font-weight:600;">${amt}</td>
+          <td style="padding:7px 6px;">${escHtml(it.soc_start)}% → ${escHtml(it.soc_end)}%</td>
+        </tr>`;
+      }).join("") : '<tr><td colspan="7" style="padding:10px;color:var(--muted);">尚無削峰填谷紀錄</td></tr>';
+    }
+  } catch (e) {}
+}
+
+async function saveScheduleSettings() {
+  const body = {
+    schedule_enabled: document.getElementById("schedule_enabled").checked ? "1" : "0",
+    summer_windows: document.getElementById("summer_windows").value,
+    nonsummer_windows: document.getElementById("nonsummer_windows").value,
+    weekend_is_holiday: document.getElementById("weekend_is_holiday").checked ? "1" : "0",
+    manual_holiday_mode: document.getElementById("manual_holiday_mode").checked ? "1" : "0",
+    holiday_all_day_charge: document.getElementById("holiday_all_day_charge").checked ? "1" : "0",
+    holiday_windows: document.getElementById("holiday_windows").value
+  };
+  const res = await fetch("/api/settings", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
+  const j = await res.json(); toast(j.message || "已儲存"); fetchStatus();
+}
+
+async function saveSysSettings() {
+  const body = {
+    user_email: document.getElementById("user_email").value,
+    smtp_host: document.getElementById("smtp_host").value,
+    smtp_port: document.getElementById("smtp_port").value,
+    smtp_use_ssl: document.getElementById("smtp_use_ssl").value,
+    smtp_user: document.getElementById("smtp_user").value,
+    smtp_pass: document.getElementById("smtp_pass").value,
+    alert_offline_sec: document.getElementById("alert_offline_sec").value,
+    alert_batt_low_v: document.getElementById("alert_batt_low_v").value,
+    alert_inv_temp: document.getElementById("alert_inv_temp").value,
+    alert_ctrl_temp: document.getElementById("alert_ctrl_temp").value
+  };
+  const res = await fetch("/api/settings", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
+  const j = await res.json();
+  document.getElementById("smtp_pass").value = "";
+  toast(j.message || "已儲存"); loadSettings();
+}
+
+async function changePassword() {
+  const res = await fetch("/api/change_password", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      old_password: document.getElementById("old_pw").value,
+      new_password: document.getElementById("new_pw").value
+    })
+  });
+  const j = await res.json();
+  if (j.ok) {
+    if (j.csrf_token) {
+      const m = document.querySelector('meta[name="csrf-token"]');
+      if (m) m.setAttribute("content", j.csrf_token);
+    }
+    document.getElementById("old_pw").value = ""; document.getElementById("new_pw").value = "";
+    toast("✅ 密碼已修改成功");
+  } else {
+    toast("❌ " + (j.error || "修改失敗"));
+  }
+}
+
+initUI();
+initDatePicker();
+loadSettings();
+fetchStatus();
+setInterval(fetchStatus, 5000);
+
+const INVERTER_PARAM_DEFS = [
+  { key: "work_mode", label: "[02] 工作模式", type: "select", cap: "rw", options: ["太陽能優先 (SOL)", "市電優先 (UTI)", "電池優先 (SBU)"] },
+  { key: "machine_charge_mode", label: "[03] 機器充電模式", type: "select", cap: "rw", options: ["只用市電 (01)", "混合充電 (SNU)", "只用太陽能 (OSO)"] },
+  { key: "input_voltage_range", label: "[00 AIr] 輸入電壓範圍", type: "select", cap: "rw", options: ["寬範圍 (APL)", "窄範圍 (UPS)"] },
+  { key: "input_freq_range", label: "[01 AFr] 輸入頻率範圍", type: "select", cap: "rw", options: ["寬範圍 (HI)", "窄範圍 (LO)"] },
+  { key: "grid_charge_current_pct", label: "[04 ACP] 市電充電電流 (10~100%)", type: "number", cap: "rw", min: 10, max: 100, step: 10 },
+  { key: "solar_charge_current_pct", label: "[05 SCP] 太陽能充電比例 (20~100%)", type: "number", cap: "rw", min: 20, max: 100, step: 10 },
+  { key: "bulk_charge_volt", label: "[06 CU] 強充電壓 (N*V, 12.0~16.5)", type: "number", cap: "rw", min: 12.0, max: 16.5, step: 0.1 },
+  { key: "float_charge_volt", label: "[07 FLU] 浮充電壓 (N*V, 12.0~16.5)", type: "number", cap: "rw", min: 12.0, max: 16.5, step: 0.1 },
+  { key: "cutoff_volt", label: "[08 COU] 鎖機電壓 (N*V, 9.0~13.5)", type: "number", cap: "rw", min: 9.0, max: 13.5, step: 0.1 },
+  { key: "back_to_grid_volt", label: "[09 DTA] 返回市電電壓 (N*V, 10.0~14.5)", type: "number", cap: "rw", min: 10.0, max: 14.5, step: 0.1 },
+  { key: "back_to_inv_volt", label: "[10 ATD] 返回逆變電壓 (N*V, 11.5~15.5)", type: "number", cap: "rw", min: 11.5, max: 15.5, step: 0.1 },
+  { key: "output_volt_110", label: "[11 OU] 輸出電壓 110V (100~120V)", type: "number", cap: "rw", min: 100, max: 120, step: 1 },
+  { key: "output_volt_220", label: "[11 OU] 輸出電壓 220V (200~240V)", type: "number", cap: "rw", min: 200, max: 240, step: 1 },
+  { key: "grid_sensitivity", label: "[12 CST] 市電靈敏度", type: "select", cap: "rw", options: ["高速 (HI)", "中速 (IDE)", "低速 (LO)"] },
+  { key: "output_freq", label: "[13 OF] 輸出頻率", type: "select", cap: "rw", options: ["50Hz", "60Hz"] },
+  { key: "fault_restart", label: "[14 RA] 故障重啟", type: "select", cap: "rw", options: ["開啟 (TE)", "關閉 (TD)"] },
+  { key: "backlight_mode", label: "[15 BLC] 背光模式", type: "select", cap: "rw", options: ["延時關閉 (LOD)", "常亮 (LON)", "常暗 (LOF)"] },
+  { key: "buzzer_mode", label: "[16 BEC] 蜂鳴器模式", type: "select", cap: "rw", options: ["開啟 (AON)", "關閉 (AOF)"] },
+  { key: "batt_cap_limit", label: "[17 BOL] 智慧電池保護 (不建議修改)", type: "select", cap: "rw", options: ["關閉 (OFF)", "開啟 (ON)"] },
+  { key: "load_limit_func", label: "[18 LL] 變壓器過溫保護 (不建議修改)", type: "select", cap: "rw", options: ["關閉 (OFF)", "開啟 (ON)"] },
+  { key: "load_offline_alarm", label: "[19 LEL] 負載告警限制 (此機不適用)", type: "select", cap: "rw", options: ["關閉 (OFF)", "開啟 (ON)"] },
+  { key: "comm_baudrate", label: "[20 BAU] 通訊口波特率 (勿隨意更改)", type: "select", cap: "rw", options: ["2400", "4800", "9600"] },
+  { key: "inv_output_mode", label: "[21 ODT] 輸出顯示模式", type: "select", cap: "rw", options: ["0", "1"] },
+  { key: "startup_batt_volt", label: "[22 BLS] 開機電池電壓 (N*V, 10.5~12.2)", type: "number", cap: "rw", min: 10.5, max: 12.2, step: 0.1 },
+  { key: "low_batt_restart_volt", label: "[23 BRU] 低電開機恢復 (N*V, 12.0~14.0)", type: "number", cap: "rw", min: 12.0, max: 14.0, step: 0.1 },
+  { key: "battery_type", label: "[24 BTT] 電池類型", type: "select", cap: "rw", options: ["密封鉛酸 (SEL)", "膠體 (GEL)", "富液 (FLD)", "自訂 (USER)", "三元鋰 (TER)", "磷酸鐵鋰 (LIF)", "磷酸鐵鋰2 (LFP)"] },
+  { key: "bms_comm_switch", label: "[25 BnS] BMS 通訊開關", type: "select", cap: "rw", options: ["關閉 (OFF)", "開啟 (ON)"] },
+  { key: "low_batt_cutoff_soc", label: "[26 BSU] 低電鎖機 SOC (5~50%)", type: "number", cap: "rw", min: 5, max: 50, step: 1 },
+  { key: "back_to_grid_soc", label: "[27 STG] 返回市電 SOC (5~50%)", type: "number", cap: "rw", min: 5, max: 50, step: 1 },
+  { key: "back_to_inv_soc", label: "[28 STB] 返回逆變 SOC (50~100%)", type: "number", cap: "rw", min: 50, max: 100, step: 1 },
+  { key: "low_batt_restart_soc", label: "[29 BSR] 開機恢復 SOC (30~100%)", type: "number", cap: "rw", min: 30, max: 100, step: 1 },
+  { key: "low_batt_alarm_volt", label: "[30 LOU] 低電報警電壓 (N*V, 10.0~15.5)", type: "number", cap: "rw", min: 10.0, max: 15.5, step: 0.1 },
+  { key: "bms_protocol", label: "[31 BPO] 鋰電池 BMS 協議", type: "select", cap: "rw", options: ["0", "1", "2", "3"] },
+  { key: "eco_mode", label: "[ECO] 節能模式", type: "select", cap: "rw", options: ["關閉 (OFF)", "開啟 (ON)"] }
+];
+
+function renderInverterParamsForm(values) {
+const grid = document.getElementById("inverterParamsGrid");
+if (!grid) return;
+grid.innerHTML = INVERTER_PARAM_DEFS.map(def => {
+const val = values[def.key] !== undefined ? values[def.key] : "";
+const isRo = def.cap === "ro";
+const badge = def.cap === "rw"
+  ? '<span class="badge badge-ok" style="margin-left:6px;font-size:0.7rem;">可遠端寫入</span>'
+  : (isRo
+    ? '<span class="badge badge-primary" style="margin-left:6px;font-size:0.7rem;">即時唯讀同步</span>'
+    : '<span class="badge" style="margin-left:6px;font-size:0.7rem;background:var(--chip-bg);color:var(--muted);">僅本機紀錄</span>');
+const disAttr = isRo ? 'disabled style="opacity:0.72;cursor:not-allowed;"' : '';
+if (def.type === "select") {
+  const opts = def.options.map(o => `<option value="${o}" ${String(val) === o ? "selected" : ""}>${o}</option>`).join("");
+  return `<div class="field"><label>${def.label}${badge}</label><select id="prm_${def.key}" ${disAttr}>${opts}</select></div>`;
+}
+const step = def.step || 1;
+const btnDis = isRo ? 'disabled style="opacity:0.45;cursor:not-allowed;"' : '';
+return `<div class="field"><label>${escHtml(def.label)}${badge}</label><div class="num-stepper"><button type="button" ${btnDis} onclick="stepParam('${def.key}', -${step}, ${def.min}, ${def.max}, ${step})">-</button><input type="number" id="prm_${def.key}" value="${escHtml(val)}" step="${step}" min="${def.min}" max="${def.max}" ${disAttr}><button type="button" ${btnDis} onclick="stepParam('${def.key}', ${step}, ${def.min}, ${def.max}, ${step})">+</button></div></div>`;
+}).join("");
+}
+
+function stepParam(key, delta, minV, maxV, step) {
+const el = document.getElementById("prm_" + key);
+if (!el) return;
+const prec = String(step).includes(".") ? String(step).split(".")[1].length : 0;
+let cur = parseFloat(el.value || "0") + delta;
+if (!isNaN(minV)) cur = Math.max(minV, cur);
+if (!isNaN(maxV)) cur = Math.min(maxV, cur);
+el.value = cur.toFixed(prec);
+}
+
+async function loadInverterParams() {
+const grid = document.getElementById("inverterParamsGrid");
+try {
+const res = await fetch("/api/inverter_params");
+const j = await res.json();
+if (res.ok && j.ok) {
+  renderInverterParamsForm(j.params || {});
+} else if (grid) {
+  grid.innerHTML = `<div style="color:var(--danger);">讀取參數失敗 (${res.status})：${escHtml(j.error || "")}</div>`;
+}
+} catch (e) {
+if (grid) grid.innerHTML = `<div style="color:var(--danger);">無法連線至 /api/inverter_params：${escHtml(e)}</div>`;
+}
+}
+
+async function saveInverterParams() {
+const params = {};
+INVERTER_PARAM_DEFS.forEach(def => {
+if (def.cap === "ro") return;
+const el = document.getElementById("prm_" + def.key);
+if (el) params[def.key] = el.value;
+});
+const res = await fetch("/api/inverter_params", {
+method: "POST",
+headers: {"Content-Type": "application/json"},
+body: JSON.stringify({ action: "save", params })
+});
+const j = await res.json();
+toast(j.ok ? (j.message || "已儲存") : ("❌ " + (j.error || "儲存失敗")));
+fetchStatus();
+if (j.dispatched && j.dispatched.length > 0) {
+  setTimeout(loadInverterParams, 5000);
+  setTimeout(loadInverterParams, 12000);
+}
+}
+
+async function resetDefaultInverterParams() {
+const res = await fetch("/api/inverter_params", {
+method: "POST",
+headers: {"Content-Type": "application/json"},
+body: JSON.stringify({ action: "reset_default" })
+});
+const j = await res.json();
+if (j.params) renderInverterParamsForm(j.params);
+toast(j.message || "已恢復預設值");
+fetchStatus();
+}
+
+window.addEventListener("DOMContentLoaded", loadInverterParams);
+
+
+
+async function loadNtfySettings() {
+  try {
+    const res = await fetch("/api/settings");
+    if (!res.ok) return;
+    const j = await res.json();
+    const cfg = j.settings || j.data || j;
+    const elEn = document.getElementById("cfg_ntfy_enabled");
+    const elUrl = document.getElementById("cfg_ntfy_url");
+    if (elEn && cfg.ntfy_enabled !== undefined) elEn.value = String(cfg.ntfy_enabled);
+    if (elUrl && cfg.ntfy_url !== undefined) elUrl.value = String(cfg.ntfy_url);
+  } catch (e) {
+    console.error("loadNtfySettings error:", e);
+  }
+}
+
+async function saveNtfySettings() {
+  const enabled = document.getElementById("cfg_ntfy_enabled")?.value || "0";
+  const url = (document.getElementById("cfg_ntfy_url")?.value || "").trim();
+  try {
+    const res = await fetch("/api/settings", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ ntfy_enabled: enabled, ntfy_url: url })
+    });
+    const j = await res.json();
+    if (res.ok && j.ok !== false) {
+      toast(j.message || "推播設定已儲存");
+    } else {
+      toast(j.error || "儲存推播設定失敗");
+    }
+  } catch (e) {
+    toast("無法連線至伺服器：" + e);
+  }
+}
+
+async function testNtfyPush() {
+  const url = (document.getElementById("cfg_ntfy_url")?.value || "").trim();
+  if (!url) {
+    toast("請先輸入 ntfy 推播網址");
+    return;
+  }
+  try {
+    const res = await fetch("/api/test_push", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ ntfy_url: url })
+    });
+    const j = await res.json();
+    toast(j.ok ? (j.message || "測試通知已送出") : (j.error || "推播發送失敗"));
+  } catch (e) {
+    toast("測試推播請求失敗：" + e);
+  }
+}
+
+window.addEventListener("DOMContentLoaded", loadNtfySettings);
+
+
+
+function setFlowLine(id, mode, color) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.classList.remove("active-fwd", "active-rev");
+  if (color) el.setAttribute("stroke", color);
+  if (mode === "fwd") el.classList.add("active-fwd");
+  else if (mode === "rev") el.classList.add("active-rev");
+}
+
+function renderSystemFlow(d) {
+  if (!d) return;
+  const pvV = Number(d.pv_voltage || 0);
+  const pvW = Number(d.pv_power || 0);
+  const gridV = Number(d.grid_voltage || 0);
+  const gridHz = Number(d.grid_freq || 0);
+  const outV = Number(d.output_voltage || 0);
+  const loadPct = Number(d.load_percent || 0);
+  const rawLoadPct = (d.raw_load_percent !== undefined && d.raw_load_percent !== null) ? Number(d.raw_load_percent) : loadPct;
+  const estW = Number(d.est_output_w || 0);
+  const battSoc = Number(d.battery_soc || 0);
+  const battV = Number(d.battery_voltage || 0);
+  const invChgA = Number(d.inv_charge_current || 0);
+  const ctrlChgA = Number(d.ctrl_charge_current || 0);
+  const invTemp = Number(d.inv_temp || 0);
+  const modeCode = Number(d.charge_mode_code || 0);
+  const modeStr = String(d.charge_mode || "");
+
+  // 1. 太陽能板狀態
+  const pvActive = pvW > 5 || ctrlChgA > 0;
+  document.getElementById("flowPvVolt").textContent = pvV.toFixed(0) + " V";
+  document.getElementById("flowPvPower").textContent = "功率：" + pvW.toFixed(1) + " W";
+  document.getElementById("flowPvStatus").textContent = pvActive ? "發電輸入中" : "無日照／待機";
+  setFlowLine("linePv", pvActive ? "fwd" : "idle", "#10b981");
+
+  // 2. 市電輸入與旁路判斷（優先採用後端明確的 is_bypass，涵蓋夜間旁路與白天 PV 旁路）
+  const isBypass = (typeof d.is_bypass === "boolean")
+    ? d.is_bypass
+    : (gridV > 80 && outV > 80 && rawLoadPct === 0);
+  const isGridChargingMode = (modeCode === 1 || modeCode === 2) || (modeStr.includes("市電") && !modeStr.includes("太陽能"));
+  const isGridCharging = isBypass && isGridChargingMode && invChgA > 0;
+  const BYPASS_CURRENT_OFFSET = 2.2;
+  const adjBypassA = isBypass ? (invChgA + BYPASS_CURRENT_OFFSET) : 0;
+  const bypassLoadW = isBypass ? (estW > 1 ? estW : (adjBypassA * outV)) : 0;
+  const gridActive = (isBypass && gridV > 80) || (invChgA > 0 && gridV > 80);
+
+  document.getElementById("flowGridVolt").textContent = gridV.toFixed(1) + " V";
+  document.getElementById("flowGridFreq").textContent = "頻率：" + gridHz.toFixed(1) + " Hz";
+  let gridStatusText = gridV > 80 ? "市電待命" : "市電離線";
+  if (gridV > 80) {
+    if (isBypass && isGridChargingMode) gridStatusText = "旁路+充電 " + adjBypassA.toFixed(1) + "A";
+    else if (isBypass && invChgA > 0) gridStatusText = "旁路供電 " + adjBypassA.toFixed(1) + "A";
+    else if (isBypass) gridStatusText = "市電旁路供電";
+    else if (invChgA > 0) gridStatusText = "充電 " + invChgA + " A";
+  }
+  document.getElementById("flowGridStatus").textContent = gridStatusText;
+  setFlowLine("lineGrid", gridActive ? "fwd" : "idle", "#f59e0b");
+
+  // 3. 逆變器運作模式
+  let invModeLabel = "待機模式";
+  if (isBypass && pvActive && isGridChargingMode) invModeLabel = "旁路+PV/市電充電";
+  else if (isBypass && pvActive) invModeLabel = "旁路＋PV 充電";
+  else if (isBypass && isGridChargingMode) invModeLabel = "旁路＋市電充電";
+  else if (isBypass) invModeLabel = "市電旁路模式";
+  else if (pvActive && loadPct > 0) invModeLabel = "PV 逆變模式";
+  else if (pvActive) invModeLabel = "PV 模式";
+  else if (loadPct > 0) invModeLabel = "電池逆變模式";
+  const invModeEl = document.getElementById("flowInvMode");
+  invModeEl.textContent = invModeLabel;
+  invModeEl.style.fontSize = invModeLabel.length >= 8 ? "14.5px" : "17px";
+  document.getElementById("flowInvTemp").textContent = "機溫：" + invTemp.toFixed(0) + " °C";
+
+  // 4. 家庭負載
+  const loadActive = loadPct > 0 || estW > 0 || bypassLoadW > 0 || outV > 80;
+  const loadWEl = document.getElementById("flowLoadW");
+  if (isBypass) {
+    const bypassLabel = isGridChargingMode ? "旁路預估(含市電充電)" : "旁路預估";
+    document.getElementById("flowLoadPct").textContent = bypassLoadW > 0 ? (bypassLoadW.toFixed(0) + " W") : "旁路直供";
+    const loadTxt = bypassLoadW > 0
+      ? (bypassLabel + " " + adjBypassA.toFixed(1) + "A×" + outV.toFixed(0) + "V")
+      : "由市電直接供電";
+    loadWEl.textContent = loadTxt;
+    loadWEl.style.fontSize = loadTxt.length > 16 ? "10.5px" : "12px";
+    document.getElementById("flowLoadVolt").textContent = "輸出：" + outV.toFixed(1) + " V";
+  } else {
+    document.getElementById("flowLoadPct").textContent = loadPct.toFixed(0) + " %";
+    loadWEl.textContent = "估算功率：" + estW.toFixed(0) + " W";
+    loadWEl.style.fontSize = "12px";
+    document.getElementById("flowLoadVolt").textContent = "輸出：" + outV.toFixed(1) + " V";
+  }
+  setFlowLine("lineLoad", loadActive ? "fwd" : "idle", "#38bdf8");
+
+  // 5. 儲能電池與充放電方向（旁路模式負載由市電直供，不應扣減負載功率）
+  document.getElementById("flowBattSoc").textContent = battSoc.toFixed(0) + " %";
+  document.getElementById("flowBattVolt").textContent = "電壓：" + battV.toFixed(1) + " V";
+  const bar = document.getElementById("flowBattBar");
+  if (bar) {
+    const pct = Math.max(5, Math.min(100, battSoc));
+    const h = Math.round(32 * pct / 100);
+    bar.setAttribute("y", String(21 + (32 - h)));
+    bar.setAttribute("height", String(h));
+    bar.setAttribute("fill", pct <= 25 ? "#ef4444" : (pct <= 50 ? "#f59e0b" : "#22c55e"));
+  }
+
+  const battStateEl = document.getElementById("flowBattState");
+  const pvDcW = battV * ctrlChgA;
+  if (isBypass) {
+    if (ctrlChgA > 0 && isGridCharging) {
+      battStateEl.textContent = "PV+市電充電 " + pvDcW.toFixed(0) + "W";
+      battStateEl.style.fill = "#22c55e";
+      setFlowLine("lineBatt", "fwd", "#22c55e");
+    } else if (ctrlChgA > 0) {
+      battStateEl.textContent = "太陽能充電 " + pvDcW.toFixed(0) + "W";
+      battStateEl.style.fill = "#22c55e";
+      setFlowLine("lineBatt", "fwd", "#22c55e");
+    } else if (isGridCharging) {
+      battStateEl.textContent = "市電充電中";
+      battStateEl.style.fill = "#22c55e";
+      setFlowLine("lineBatt", "fwd", "#22c55e");
+    } else {
+      battStateEl.textContent = "待機／未充電";
+      battStateEl.style.fill = "#94a3b8";
+      setFlowLine("lineBatt", "idle", "#22c55e");
+    }
+  } else {
+    const netBattW = pvDcW - estW;
+    if (estW > 30 && netBattW < -30) {
+      battStateEl.textContent = "放電供電 " + Math.abs(netBattW).toFixed(0) + "W";
+      battStateEl.style.fill = "#f97316";
+      setFlowLine("lineBatt", "rev", "#f97316");
+    } else if (ctrlChgA > 0 && netBattW > 30) {
+      battStateEl.textContent = "淨充電中 " + netBattW.toFixed(0) + "W";
+      battStateEl.style.fill = "#22c55e";
+      setFlowLine("lineBatt", "fwd", "#22c55e");
+    } else {
+      battStateEl.textContent = "浮充／待機";
+      battStateEl.style.fill = "#94a3b8";
+      setFlowLine("lineBatt", "idle", "#22c55e");
+    }
+  }
+
+  const upd = document.getElementById("flowUpdatedText");
+  if (upd && d.time_str) upd.textContent = "更新時間：" + d.time_str;
+}
+
+
+
+function updatePeakVoltHint() {
+  const v12 = parseFloat(document.getElementById("cfg_peak_shave_min_volt_12v")?.value || "11.0");
+  const hint = document.getElementById("peakVolt48Hint");
+  if (hint && !Number.isNaN(v12)) {
+    hint.textContent = "對應 48V 系統保護門檻：" + (v12 * 4).toFixed(1) + " V（任一門檻達成即停止放電）";
+  }
+}
+
+async function loadPeakShaveSettings() {
+  try {
+    const res = await fetch("/api/settings");
+    if (!res.ok) return;
+    const j = await res.json();
+    const cfg = j.settings || j.data || j;
+    const setVal = (id, key, def) => {
+      const el = document.getElementById(id);
+      if (el && cfg[key] !== undefined) el.value = String(cfg[key]);
+      else if (el && def !== undefined) el.value = def;
+    };
+    setVal("cfg_peak_shave_enabled", "peak_shave_enabled", "0");
+    setVal("cfg_peak_shave_notify", "peak_shave_notify", "1");
+    setVal("cfg_peak_shave_start", "peak_shave_start", "16:00");
+    setVal("cfg_peak_shave_end", "peak_shave_end", "22:00");
+    setVal("cfg_peak_shave_min_soc", "peak_shave_min_soc", "50");
+    setVal("cfg_peak_shave_min_volt_12v", "peak_shave_min_volt_12v", "12.0");
+    updatePeakVoltHint();
+  } catch (e) {}
+}
+
+async function savePeakShaveSettings() {
+  const payload = {
+    peak_shave_enabled: document.getElementById("cfg_peak_shave_enabled")?.value || "0",
+    peak_shave_notify: document.getElementById("cfg_peak_shave_notify")?.value || "1",
+    peak_shave_start: document.getElementById("cfg_peak_shave_start")?.value || "17:00",
+    peak_shave_end: document.getElementById("cfg_peak_shave_end")?.value || "22:00",
+    peak_shave_min_soc: document.getElementById("cfg_peak_shave_min_soc")?.value || "50",
+    peak_shave_min_volt_12v: document.getElementById("cfg_peak_shave_min_volt_12v")?.value || "11.0"
+  };
+  try {
+    const res = await fetch("/api/peak_shave", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload)
+    });
+    const j = await res.json();
+    if (res.ok && j.ok !== false) {
+      toast(j.message || "削峰設定已儲存");
+      const el = document.getElementById("peakShaveLiveStatus");
+      if (el && j.peak_shave && j.peak_shave.text) {
+        el.textContent = "目前狀態：" + j.peak_shave.text;
+      }
+    } else {
+      toast(j.error || "儲存失敗");
+    }
+  } catch (e) {
+    toast("儲存失敗：" + e);
+  }
+}
+
+window.addEventListener("DOMContentLoaded", () => {
+  loadPeakShaveSettings();
+});
+
+
+
+let _invParamSyncing = false;
+async function syncInverterParamsFromHost() {
+  if (_invParamSyncing) return;
+  _invParamSyncing = true;
+  try {
+    if (typeof toast === "function") toast("🔄 正在向主機讀取最新參數...");
+    const res = await fetch("/api/inverter_params/sync", { method: "POST" });
+    if (!res.ok) return;
+    const j = await res.json();
+    const params = j.params || {};
+    // 優先呼叫頁面既有的參數載入函式
+    if (typeof loadInverterParams === "function") {
+      await loadInverterParams();
+    }
+    // 同步直接回填對應 id/name 的表單欄位，確保畫面即時刷新
+    Object.entries(params).forEach(([k, v]) => {
+      const candidates = [
+        document.getElementById(k),
+        document.getElementById("param_" + k),
+        document.getElementById("ip_" + k),
+        document.getElementById("inv_" + k),
+        document.querySelector('[name="' + k + '"]')
+      ];
+      candidates.forEach(el => {
+        if (el && ("value" in el)) el.value = String(v);
+      });
+    });
+    if (typeof toast === "function") {
+      toast(j.fresh ? "✅ 已從主機同步最新參數" : "✅ 已更新為最新封包參數");
+    }
+  } catch (e) {
+    if (typeof toast === "function") toast("同步主機參數失敗：" + e);
+  } finally {
+    _invParamSyncing = false;
+  }
+}
+
+document.addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button, .tab-btn, a");
+  if (btn && btn.textContent && btn.textContent.includes("逆變器參數設定")) {
+    syncInverterParamsFromHost();
+  }
+});
+
+</script>
+
+<script>
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  });
+}
+</script>
+
+</body>
+</html>

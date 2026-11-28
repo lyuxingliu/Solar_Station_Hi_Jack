@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="csrf-token" content="{{ csrf_token }}">
+<title>登入｜太陽能離線監控系統</title>
+<style>
+  :root {
+    --bg: #f1f5f9; --card: #ffffff; --text: #0f172a; --muted: #64748b;
+    --border: #cbd5e1; --primary: #2563eb; --danger: #dc2626; --ok: #16a34a;
+  }
+  [data-theme="dark"] {
+    --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8;
+    --border: #334155; --primary: #3b82f6; --danger: #ef4444; --ok: #22c55e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--bg); color: var(--text);
+    display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 16px;
+  }
+  .card {
+    width: 100%; max-width: 380px; background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 28px; box-shadow: 0 10px 25px rgba(0,0,0,0.08);
+  }
+  h1 { margin: 0 0 6px; font-size: 1.35rem; }
+  p.sub { margin: 0 0 22px; color: var(--muted); font-size: 0.9rem; }
+  label { display: block; font-size: 0.85rem; margin: 12px 0 6px; color: var(--muted); }
+  input {
+    width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--text); font-size: 1rem;
+  }
+  button {
+    width: 100%; margin-top: 18px; padding: 11px; border: none; border-radius: 8px;
+    background: var(--primary); color: #fff; font-size: 1rem; font-weight: 600; cursor: pointer;
+  }
+  .err { color: var(--danger); font-size: 0.9rem; margin-top: 10px; }
+  .ok { color: var(--ok); font-size: 0.9rem; margin-top: 10px; }
+  .link-row { display: flex; justify-content: space-between; margin-top: 14px; font-size: 0.88rem; }
+  .link-btn { background: none; border: none; color: var(--primary); cursor: pointer; padding: 0; width: auto; margin: 0; font-weight: 500; }
+  .hidden { display: none; }
+</style>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2214%22%20fill%3D%22%230f172a%22/%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2219%22%20r%3D%228%22%20fill%3D%22%23f59e0b%22/%3E%3Cpath%20d%3D%22M32%205v4M18%2019h-4M50%2019h-4M22%209l3%203M42%209l-3%203%22%20stroke%3D%22%23f59e0b%22%20stroke-width%3D%223.5%22%20stroke-linecap%3D%22round%22/%3E%3Cpath%20d%3D%22M14%2034h36l6%2021H8l6-21z%22%20fill%3D%22%231d4ed8%22%20stroke%3D%22%2338bdf8%22%20stroke-width%3D%223%22%20stroke-linejoin%3D%22round%22/%3E%3Cpath%20d%3D%22M26%2034l-2%2021M38%2034l2%2021M11%2044.5h42%22%20stroke%3D%22%2338bdf8%22%20stroke-width%3D%222.5%22/%3E%3C/svg%3E">
+</head>
+<body>
+<div class="card">
+  <h1>☀️ 太陽能離線監控系統</h1>
+  <p class="sub">GPLX6.3K / RWB1 本地管理控制台</p>
+
+  <form id="loginForm" method="POST" action="/login">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>帳號</label>
+    <input type="text" name="username" required autofocus placeholder="預設 admin">
+    <label>密碼</label>
+    <input type="password" name="password" required placeholder="請輸入密碼">
+    {% if error %}<div class="err">{{ error }}</div>{% endif %}
+    <button type="submit">登入系統</button>
+    <div class="link-row">
+      <button type="button" class="link-btn" onclick="toggleTheme()">切換明暗模式</button>
+      <button type="button" class="link-btn" onclick="showForgot(true)">忘記密碼？</button>
+    </div>
+  </form>
+
+  <div id="forgotBox" class="hidden">
+    <label>帳號</label>
+    <input type="text" id="fpUser" placeholder="請輸入帳號 (如 admin)">
+    <label>註冊 Email</label>
+    <input type="email" id="fpEmail" placeholder="請輸入系統內設定的 Email">
+    <div id="fpMsg"></div>
+    <button type="button" onclick="submitForgot()">寄送新密碼至信箱</button>
+    <div class="link-row">
+      <button type="button" class="link-btn" onclick="showForgot(false)">← 返回登入</button>
+    </div>
+  </div>
+</div>
+
+<script>
+  const savedTheme = localStorage.getItem("solar_theme") || "dark";
+  document.documentElement.setAttribute("data-theme", savedTheme);
+  function toggleTheme() {
+    const cur = document.documentElement.getAttribute("data-theme");
+    const nxt = cur === "dark" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", nxt);
+    localStorage.setItem("solar_theme", nxt);
+  }
+  function showForgot(show) {
+    document.getElementById("loginForm").classList.toggle("hidden", show);
+    document.getElementById("forgotBox").classList.toggle("hidden", !show);
+  }
+  async function submitForgot() {
+    const msg = document.getElementById("fpMsg");
+    msg.className = ""; msg.textContent = "寄送中...";
+    const csrfTok = document.querySelector('meta[name="csrf-token"]')?.content || "";
+    const res = await fetch("/api/forgot_password", {
+      method: "POST", headers: {"Content-Type": "application/json", "X-CSRF-Token": csrfTok},
+      body: JSON.stringify({
+        username: document.getElementById("fpUser").value,
+        email: document.getElementById("fpEmail").value
+      })
+    });
+    const d = await res.json();
+    if (d.ok) { msg.className = "ok"; msg.textContent = d.message; }
+    else { msg.className = "err"; msg.textContent = d.error || "重設失敗"; }
+  }
+</script>
+</body>
+</html>
