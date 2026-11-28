@@ -1,0 +1,10 @@
+venv/
+__pycache__/
+*.pyc
+solar_data.db*
+.secret_key
+.widget_token
+config.json
+AGENTS.md
+*.bak
+*.log

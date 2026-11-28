@@ -1,0 +1,2422 @@
+import base64
+import datetime
+import hmac
+import ipaddress
+import json
+import os
+import secrets
+import smtplib
+import socket
+import sqlite3
+import string
+import struct
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from email.mime.text import MIMEText
+from functools import wraps
+
+import paho.mqtt.client as mqtt
+from flask import (
+    Flask, jsonify, redirect, render_template, request, session, url_for
+)
+from werkzeug.security import check_password_hash, generate_password_hash
+
+# ================= 基本設定（由 config.json 載入） =================
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+_CONFIG_PATH = os.environ.get("SOLAR_CONFIG", os.path.join(_APP_DIR, "config.json"))
+
+
+def _load_local_config():
+    cfg = {}
+    if os.path.exists(_CONFIG_PATH):
+        try:
+            with open(_CONFIG_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    cfg = data
+        except Exception as e:
+            print(f"Warning: failed to load {_CONFIG_PATH}: {e}")
+    return cfg
+
+
+LOCAL_CONFIG = _load_local_config()
+
+BASE_DIR = (os.environ.get("SOLAR_BASE_DIR") or str(LOCAL_CONFIG.get("base_dir") or "")).strip() or _APP_DIR
+SITE_DOMAIN = (os.environ.get("SOLAR_SITE_DOMAIN") or str(LOCAL_CONFIG.get("site_domain") or "")).strip()
+DB_PATH = os.path.join(BASE_DIR, "solar_data.db")
+SECRET_FILE = os.path.join(BASE_DIR, ".secret_key")
+
+MQTT_HOST = (os.environ.get("SOLAR_MQTT_HOST") or str(LOCAL_CONFIG.get("mqtt_host") or "127.0.0.1")).strip()
+MQTT_PORT = int(os.environ.get("SOLAR_MQTT_PORT") or LOCAL_CONFIG.get("mqtt_port") or 1883)
+DTU_ID = (os.environ.get("SOLAR_DTU_ID") or str(LOCAL_CONFIG.get("dtu_id") or "")).strip()
+WEB_HOST = (os.environ.get("SOLAR_WEB_HOST") or str(LOCAL_CONFIG.get("web_host") or "127.0.0.1")).strip()
+WEB_PORT = int(os.environ.get("SOLAR_WEB_PORT") or LOCAL_CONFIG.get("web_port") or 8080)
+SESSION_COOKIE_SECURE = bool(LOCAL_CONFIG.get("session_cookie_secure", True))
+
+CMD_GRID_ONLY = "Q1NQQQpDU0lQQU0DAAEE"   # 01: 只用市電充電
+CMD_HYBRID_CHG = "Q1NQQQpDU0lQQU0DAAIF"  # 02: 混合充電 (SNU)
+CMD_SOLAR_ONLY = "Q1NQQQpDU0lQQU0DAAMG"  # 03: 只用太陽能充電
+
+app = Flask(__name__)
+app.config["TEMPLATES_AUTO_RELOAD"] = True
+
+def get_secret_key():
+    if os.path.exists(SECRET_FILE):
+        with open(SECRET_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    key = secrets.token_hex(32)
+    with open(SECRET_FILE, "w", encoding="utf-8") as f:
+        f.write(key)
+    return key
+
+app.secret_key = get_secret_key()
+
+# ================= 資訊安全加固設定 =================
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SECURE"] = SESSION_COOKIE_SECURE
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+_auth_rate_hits = {}
+_auth_rate_lock = threading.Lock()
+
+
+def _get_client_ip():
+    """取得真實客戶端 IP：本機 Apache 反向代理附加於 X-Forwarded-For 最右側，不可信任最左側偽造值。"""
+    remote = (request.remote_addr or "unknown").strip()
+    xff = request.headers.get("X-Forwarded-For", "").strip()
+    if xff and remote in ("127.0.0.1", "::1"):
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
+    return remote
+
+
+def _record_rate_hit(bucket_key, limit=10, window=300):
+    """執行緒安全之滑動視窗速率限制，回傳 True 表示已超限。"""
+    now_ts = time.time()
+    with _auth_rate_lock:
+        if len(_auth_rate_hits) > 500:
+            stale = [k for k, ts_list in _auth_rate_hits.items() if not ts_list or (now_ts - ts_list[-1] >= window)]
+            for k in stale:
+                _auth_rate_hits.pop(k, None)
+        hits = [t for t in _auth_rate_hits.get(bucket_key, []) if now_ts - t < window]
+        if len(hits) >= limit:
+            _auth_rate_hits[bucket_key] = hits
+            return True
+        hits.append(now_ts)
+        _auth_rate_hits[bucket_key] = hits
+        return False
+
+
+def _get_csrf_token():
+    tok = session.get("csrf_token")
+    if not tok:
+        tok = secrets.token_hex(32)
+        session["csrf_token"] = tok
+    return tok
+
+
+def _is_same_origin():
+    """檢查 Origin / Referer（若有提供）是否與目前站台 host 一致，防止跨子網域 CSRF。"""
+    expected_host = (request.host or "").lower()
+    for hdr in ("Origin", "Referer"):
+        val = request.headers.get(hdr, "").strip()
+        if val:
+            try:
+                parsed = urllib.parse.urlparse(val)
+                if parsed.netloc and parsed.netloc.lower() != expected_host:
+                    return False
+            except Exception:
+                return False
+    return True
+
+
+def _validate_ntfy_url(url):
+    """嚴格驗證推播 URL，僅允許公開網路 HTTPS 端點，阻擋 SSRF（內網、loopback、metadata、非 HTTPS）。"""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return False, "推播網址格式無效"
+    if parsed.scheme.lower() != "https":
+        return False, "推播網址僅允許使用 https:// 協定"
+    if parsed.username or parsed.password:
+        return False, "推播網址不可包含帳密資訊"
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in ("localhost", "ip6-localhost") or host.endswith((".local", ".internal", ".localhost")):
+        return False, "推播網址不可指向本機或內部網域"
+    port = parsed.port or 443
+    if not (1 <= port <= 65535):
+        return False, "推播網址埠號無效"
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return False, "推播主機名稱無法解析"
+    if not infos:
+        return False, "推播主機名稱無法解析"
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False, "推播主機 IP 格式異常"
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            return False, "推播網址不可指向內網或保留 IP 位址"
+    return True, ""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(newurl, code, "Redirect blocked for security", headers, fp)
+
+
+@app.before_request
+def _security_rate_limit():
+    if request.method == "POST" and request.path in ("/login", "/api/forgot_password"):
+        ip = _get_client_ip()
+        if _record_rate_hit(f"auth:{ip}", limit=10, window=300):
+            return jsonify({"ok": False, "error": "嘗試次數過多，請 5 分鐘後再試"}), 429
+
+    if request.method in ("POST", "PUT", "DELETE", "PATCH"):
+        if not _is_same_origin():
+            return jsonify({"ok": False, "error": "跨來源請求已遭拒絕"}), 403
+        # 所有已登入狀態的寫入操作皆強制驗證 CSRF Token；登入與忘記密碼若已建立 session 亦驗證
+        require_csrf = ("user_id" in session) or (request.path in ("/login", "/api/forgot_password") and "csrf_token" in session)
+        if require_csrf:
+            expected = session.get("csrf_token", "")
+            provided = (request.headers.get("X-CSRF-Token") or request.form.get("csrf_token") or "").strip()
+            if not expected or not provided or not hmac.compare_digest(provided, expected):
+                if request.path.startswith("/api/"):
+                    return jsonify({"ok": False, "error": "安全憑證 (CSRF Token) 無效或已過期，請重新整理頁面"}), 403
+                return render_template("login.html", error="表單安全憑證已過期，請重新登入", csrf_token=_get_csrf_token()), 403
+
+
+@app.after_request
+def _security_headers(resp):
+    resp.headers["X-Frame-Options"] = "SAMEORIGIN"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Referrer-Policy"] = "same-origin"
+    resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    resp.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "font-src 'self' data:; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "frame-ancestors 'self'; "
+        "form-action 'self'"
+    )
+    if request.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+app.permanent_session_lifetime = datetime.timedelta(days=7)
+
+# ================= 全域即時狀態 =================
+state_lock = threading.Lock()
+latest_data = {
+    "timestamp": 0,
+    "time_str": "尚未連線",
+    "inv_fw": "--",
+    "grid_voltage": 0.0,
+    "grid_freq": 0.0,
+    "output_voltage": 0.0,
+    "output_freq": 0.0,
+    "battery_voltage": 0.0,
+    "battery_soc": 0,
+    "usable_kwh": 0.0,
+    "est_output_w": 0.0,
+    "mppt_eff": 0.0,
+    "est_rem_hours": 0.0,
+    "inv_charge_current": 0,
+    "ctrl_charge_current": 0,
+    "load_percent": 0,
+    "raw_load_percent": 0,
+    "is_bypass": False,
+    "inv_temp": 0,
+    "ctrl_temp": 0,
+    "pv_voltage": 0,
+    "pv_current": 0.0,
+    "pv_power": 0.0,
+    "inv_status_code": 20,
+    "ctrl_status_code": 20,
+    "run_mode_code": 0,
+    "work_mode_code": 0,
+    "work_mode": "未知",
+    "charge_mode_code": 0,
+    "charge_mode": "未知",
+    "last_rpc_reply": "",
+    "last_rpc_time": ""
+}
+
+mqtt_client = None
+last_cmd_sent_ts = 0
+last_work_mode_cmd_ts = 0
+
+# ================= 資料庫初始化與工具 =================
+DEFAULT_SETTINGS = {
+    # 排程設定 (預設台灣簡易型二段式時間電價離峰時段)
+    "schedule_enabled": "0",
+    "summer_windows": "00:00-09:00",
+    "nonsummer_windows": "00:00-06:00,11:00-14:00",
+    "weekend_is_holiday": "1",
+    "manual_holiday_mode": "0",
+    "holiday_all_day_charge": "1",
+    "holiday_windows": "00:00-23:59",
+    # 一鍵充電覆寫 (0 表示未啟用, -1 表示無限期, >0 為到期時間戳)
+    "one_click_until": "0",
+    # 告警門檻
+    "alert_offline_sec": "180",
+    "alert_inv_temp": "60",
+    "alert_ctrl_temp": "65",
+    "alert_batt_low_v": "47.0",
+    # SMTP 寄信設定 (忘記密碼用)
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": "465",
+    "smtp_use_ssl": "1",
+    "smtp_user": "",
+    "smtp_pass": "",
+    "smtp_from": "",
+    "ntfy_enabled": "0",
+    "ntfy_url": "",
+    "peak_shave_enabled": "0",
+    "peak_shave_notify": "1",
+    "peak_shave_start": "16:00",
+    "peak_shave_end": "22:00",
+    "peak_shave_min_soc": "50",
+    "peak_shave_min_volt_12v": "12.0",
+    "peak_shave_cmd_on": "",
+    "peak_shave_cmd_off": "",
+    # 電價與電池折舊分析參數（預設台電住商簡易型二段式時間電價）
+    "tariff_summer_peak": "5.16",
+    "tariff_summer_offpeak": "2.06",
+    "tariff_nonsummer_peak": "4.93",
+    "tariff_nonsummer_offpeak": "1.99",
+    "batt_pack_cost_ntd": "24000",
+    "batt_cycle_life": "450",
+    # 智慧供電自動切換 ([02] UTI <-> SOL)：太陽能不足或重載時自動切市電保護電池
+    "smart_supply_enabled": "1",
+    "smart_min_soc": "60",
+    "smart_min_pv_w": "300",
+    "smart_max_disch_w": "250",
+    "smart_hold_sec": "180",
+}
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("PRAGMA journal_mode=WAL;")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            email TEXT NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS telemetry (
+            ts INTEGER PRIMARY KEY,
+            grid_voltage REAL,
+            grid_freq REAL,
+            output_voltage REAL,
+            output_freq REAL,
+            battery_voltage REAL,
+            battery_soc INTEGER,
+            usable_kwh REAL,
+            inv_charge_current INTEGER,
+            ctrl_charge_current INTEGER,
+            load_percent INTEGER,
+            inv_temp INTEGER,
+            ctrl_temp INTEGER,
+            pv_voltage INTEGER,
+            pv_current REAL,
+            pv_power REAL,
+            charge_mode_code INTEGER
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS action_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            message TEXT NOT NULL
+        )
+    """)
+    # 建立預設管理者帳號 (預設 admin / admin1234)
+    cur.execute("SELECT COUNT(*) FROM users")
+    if cur.fetchone()[0] == 0:
+        cur.execute(
+            "INSERT INTO users (username, password_hash, email) VALUES (?, ?, ?)",
+            ("admin", generate_password_hash("admin1234"), "admin@example.com")
+        )
+    for k, v in DEFAULT_SETTINGS.items():
+        cur.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
+    cur.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", ("app_alert_token", secrets.token_hex(16)))
+    conn.commit()
+    conn.close()
+
+def get_all_settings():
+    conn = get_db()
+    rows = conn.execute("SELECT key, value FROM settings").fetchall()
+    conn.close()
+    res = dict(DEFAULT_SETTINGS)
+    for r in rows:
+        res[r["key"]] = r["value"]
+    return res
+
+def save_settings(updates):
+    conn = get_db()
+    for k, v in updates.items():
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (k, str(v))
+        )
+    conn.commit()
+    conn.close()
+
+def add_log(source, message):
+    try:
+        conn = get_db()
+        conn.execute(
+            "INSERT INTO action_logs (ts, source, message) VALUES (?, ?, ?)",
+            (int(time.time()), source, message)
+        )
+        conn.execute("DELETE FROM action_logs WHERE id NOT IN (SELECT id FROM action_logs ORDER BY id DESC LIMIT 100)")
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+# ================= CSB HRL12390W (48V 100Ah) 容量推算（庫侖積分＋靜置電壓校準） =================
+BATT_NOMINAL_V = 48.0
+BATT_AH = 100.0
+BATT_TOTAL_KWH = (BATT_NOMINAL_V * BATT_AH) / 1000.0  # 4.8 kWh
+BATT_TOTAL_WH = BATT_TOTAL_KWH * 1000.0  # 4800 Wh
+BATT_SAFE_DOD = 0.50  # 每日削峰填谷建議最大放電深度 50% (2.4 kWh)
+BATT_SAFE_KWH = BATT_TOTAL_KWH * BATT_SAFE_DOD
+MAX_GRID_CHG_DC_A = 60.0  # GPLX6.3K 100% 市電充電對應直流基準電流 (20% ≈ 12A)
+
+# 48V 鉛酸電壓 -> 靜置基準 SOC (%) 錨點
+HRL48_CURVE = [
+    (46.0, 0.0),
+    (47.6, 30.0),
+    (48.4, 50.0),
+    (49.2, 65.0),
+    (50.0, 80.0),
+    (51.2, 100.0),
+]
+
+_soc_lock = threading.Lock()
+_soc_state = {
+    "soc_pct": None,
+    "last_ts": 0,
+    "rest_since_ts": 0,
+    "last_save_ts": 0,
+}
+
+def _volt_to_ocv_soc(batt_v: float) -> float:
+    if batt_v <= 10.0:
+        return 0.0
+    if batt_v <= HRL48_CURVE[0][0]:
+        return HRL48_CURVE[0][1]
+    if batt_v >= HRL48_CURVE[-1][0]:
+        return HRL48_CURVE[-1][1]
+    for (v0, s0), (v1, s1) in zip(HRL48_CURVE[:-1], HRL48_CURVE[1:]):
+        if v0 <= batt_v <= v1:
+            return s0 + ((batt_v - v0) / (v1 - v0)) * (s1 - s0)
+    return 0.0
+
+def _load_persisted_soc():
+    try:
+        conn = get_db()
+        rows = dict(conn.execute(
+            "SELECT key, value FROM settings WHERE key IN ('soc_est_pct', 'soc_est_ts')"
+        ).fetchall())
+        conn.close()
+        if "soc_est_pct" in rows:
+            return float(rows["soc_est_pct"]), int(float(rows.get("soc_est_ts", "0")))
+    except Exception:
+        pass
+    return None, 0
+
+def _persist_soc(soc_pct: float, ts: int):
+    try:
+        conn = get_db()
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('soc_est_pct', ?)", (f"{soc_pct:.2f}",))
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('soc_est_ts', ?)", (str(int(ts)),))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+def calc_hrl12390w_metrics(batt_v: float, is_charging: bool):
+    if batt_v <= 10.0:
+        return 0, 0.0
+    eff_v = (batt_v - 1.4) if is_charging else batt_v
+    soc_int = int(round(max(0.0, min(100.0, _volt_to_ocv_soc(eff_v)))))
+    usable_kwh = round(BATT_SAFE_KWH * (soc_int / 100.0), 2)
+    return soc_int, usable_kwh
+
+def update_coulomb_soc(
+    now_ts: int,
+    batt_v: float,
+    is_bypass: bool,
+    charge_mode_code: int,
+    inv_chg_a: int,
+    ctrl_chg_a: int,
+    pv_power: float,
+    est_output_w: float,
+    grid_chg_pct: int = 20,
+    persist: bool = True,
+):
+    """以安時/能量積分計算電池容量，避免充電時電壓驟升直接跳 100%；靜置時緩慢以開路電壓自動校準。"""
+    if batt_v <= 10.0:
+        return 0, 0.0
+
+    with _soc_lock:
+        if _soc_state["soc_pct"] is None:
+            saved_soc, saved_ts = _load_persisted_soc()
+            if saved_soc is not None and 0.0 <= saved_soc <= 100.0:
+                _soc_state["soc_pct"] = saved_soc
+                _soc_state["last_ts"] = saved_ts if saved_ts > 0 else now_ts
+            else:
+                init_is_chg = (ctrl_chg_a > 0) or (is_bypass and charge_mode_code in (1, 2) and inv_chg_a > 0)
+                _soc_state["soc_pct"] = _volt_to_ocv_soc((batt_v - 1.4) if init_is_chg else batt_v)
+                _soc_state["last_ts"] = now_ts
+
+        cur_soc = float(_soc_state["soc_pct"])
+        dt = max(0, min(300, now_ts - int(_soc_state["last_ts"] or now_ts)))
+
+        is_grid_chg = is_bypass and charge_mode_code in (1, 2) and inv_chg_a > 0
+        is_pv_chg = ctrl_chg_a > 0
+
+        if is_bypass:
+            if is_grid_chg or is_pv_chg:
+                _soc_state["rest_since_ts"] = 0
+                if dt > 0:
+                    # 鉛酸高電量(>85%)進入恆壓吸收期，充電電流自然遞減
+                    taper = 1.0 if cur_soc <= 85.0 else max(0.25, 1.0 - (cur_soc - 85.0) / 20.0)
+                    grid_dc_a = (MAX_GRID_CHG_DC_A * max(5, min(100, grid_chg_pct)) / 100.0) * taper if is_grid_chg else 0.0
+                    dc_in_w = (batt_v * grid_dc_a * 0.85) + (pv_power * 0.88 if is_pv_chg else 0.0)
+                    delta_soc = (dc_in_w * (dt / 3600.0) / BATT_TOTAL_WH) * 100.0
+                    cur_soc = min(100.0, cur_soc + delta_soc)
+            else:
+                # 旁路靜置未充電：靜置超過 5 分鐘後，緩慢以開路電壓校準消除累積誤差
+                if _soc_state["rest_since_ts"] == 0:
+                    _soc_state["rest_since_ts"] = now_ts
+                elif (now_ts - _soc_state["rest_since_ts"]) >= 300 and dt > 0:
+                    ocv_soc = _volt_to_ocv_soc(batt_v)
+                    alpha = min(0.15, (dt / 60.0) * 0.05)
+                    cur_soc = cur_soc + (ocv_soc - cur_soc) * alpha
+        else:
+            # 逆變供電模式：依 PV 功率與估算輸出負載計算淨充放電功率
+            _soc_state["rest_since_ts"] = 0
+            if dt > 0:
+                if pv_power >= est_output_w:
+                    net_w = (pv_power - est_output_w) * 0.88
+                else:
+                    # 放電計入逆變轉換效率約 90%
+                    net_w = pv_power - (est_output_w / 0.90)
+                delta_soc = (net_w * (dt / 3600.0) / BATT_TOTAL_WH) * 100.0
+                cur_soc = max(0.0, min(100.0, cur_soc + delta_soc))
+            # 低壓安全下修防線：電壓逼近下限時以電壓查表為上限，避免低電保護失靈
+            if batt_v <= 47.0:
+                cur_soc = min(cur_soc, _volt_to_ocv_soc(batt_v))
+
+        cur_soc = max(0.0, min(100.0, cur_soc))
+        _soc_state["soc_pct"] = cur_soc
+        _soc_state["last_ts"] = now_ts
+
+        if persist and (now_ts - _soc_state["last_save_ts"] >= 60 or _soc_state["last_save_ts"] == 0):
+            _soc_state["last_save_ts"] = now_ts
+            _persist_soc(cur_soc, now_ts)
+
+        soc_int = int(round(cur_soc))
+        usable_kwh = round(BATT_SAFE_KWH * (soc_int / 100.0), 2)
+        return soc_int, usable_kwh
+
+
+INVERTER_RATED_W = 6500.0
+
+def calc_power_and_efficiency(batt_v: float, inv_chg_a: int, ctrl_chg_a: int, load_pct: int, pv_v: int, pv_a: float, usable_kwh: float):
+    est_output_w = round(INVERTER_RATED_W * max(0, load_pct) / 100.0, 1)
+
+    pv_in_w = pv_v * pv_a
+    batt_chg_w = batt_v * max(0, ctrl_chg_a)
+    if pv_v > 10 and pv_in_w > 1.0 and batt_chg_w > 0:
+        mppt_eff = round(min(100.0, max(0.0, (batt_chg_w / pv_in_w) * 100.0)), 1)
+    else:
+        mppt_eff = 0.0
+
+    if est_output_w > 1.0 and usable_kwh > 0:
+        # 若太陽能供電充足，淨電池消耗較小；此處以估算輸出負載計算基準剩餘小時數
+        est_rem_hours = round(usable_kwh / (est_output_w / 1000.0), 1)
+    else:
+        est_rem_hours = 0.0
+
+    return est_output_w, mppt_eff, est_rem_hours
+
+# ================= VPHBQ 封包解析與 MQTT 引擎 =================
+def rand_str(n=9):
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(n))
+
+def parse_vphbq(co_b64):
+    raw = base64.b64decode(co_b64)
+    if len(raw) < 54 or not raw.startswith(b"VPHBQ"):
+        return None
+
+    grid_v, grid_hz, out_v, out_hz, batt_v = struct.unpack_from("<HHHHH", raw, 17)
+    pv_v = struct.unpack_from("<H", raw, 39)[0]
+
+    grid_voltage = round(grid_v / 10.0, 1)
+    output_voltage = round(out_v / 10.0, 1)
+    batt_voltage = round(batt_v / 10.0, 1)
+    inv_chg_a = raw[28]
+    raw_load_pct = raw[29]
+    ctrl_chg_a = raw[41]
+    charge_mode_code = raw[53]
+    pv_power = round(batt_voltage * ctrl_chg_a, 1)
+    pv_current = round(pv_power / pv_v, 2) if pv_v > 5 else 0.0
+    is_bypass = (raw_load_pct == 0 and grid_voltage > 80 and output_voltage > 80)
+    base_out_w = round(INVERTER_RATED_W * max(0, raw_load_pct) / 100.0, 1)
+    grid_chg_pct = raw[54] if (len(raw) > 54 and 5 <= raw[54] <= 100) else 20
+    now_ts = int(time.time())
+    est_soc, usable_kwh = update_coulomb_soc(
+        now_ts=now_ts,
+        batt_v=batt_voltage,
+        is_bypass=is_bypass,
+        charge_mode_code=charge_mode_code,
+        inv_chg_a=inv_chg_a,
+        ctrl_chg_a=ctrl_chg_a,
+        pv_power=pv_power,
+        est_output_w=base_out_w,
+        grid_chg_pct=grid_chg_pct,
+    )
+    est_output_w, mppt_eff, est_rem_hours = calc_power_and_efficiency(
+        batt_voltage, inv_chg_a, ctrl_chg_a, raw_load_pct, pv_v, pv_current, usable_kwh
+    )
+
+    charge_map = {1: "只用市電", 2: "混合充電", 3: "只用太陽能"}
+    work_mode_code = raw[52] if len(raw) > 52 else 0
+    work_map = {1: "市電優先 (UTI)", 2: "太陽能優先 (SOL)", 3: "電池優先 (SBU)"}
+    return {
+        "timestamp": now_ts,
+        "time_str": datetime.datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M:%S"),
+        "inv_fw": f"{raw[14]}.{raw[15]:02d}",
+        "grid_voltage": grid_voltage,
+        "grid_freq": round(grid_hz / 10.0, 1),
+        "output_voltage": output_voltage,
+        "output_freq": round(out_hz / 10.0, 1),
+        "battery_voltage": batt_voltage,
+        "battery_soc": est_soc,
+        "usable_kwh": usable_kwh,
+        "est_output_w": est_output_w,
+        "mppt_eff": mppt_eff,
+        "est_rem_hours": est_rem_hours,
+        "inv_charge_current": inv_chg_a,
+        "ctrl_charge_current": ctrl_chg_a,
+        "load_percent": raw_load_pct,
+        "raw_load_percent": raw_load_pct,
+        "is_bypass": is_bypass,
+        "inv_temp": raw[30],
+        "ctrl_temp": raw[42],
+        "pv_voltage": pv_v,
+        "pv_current": pv_current,
+        "pv_power": pv_power,
+        "inv_status_code": raw[31],
+        "ctrl_status_code": raw[43],
+        "run_mode_code": raw[35],
+        "work_mode_code": work_mode_code,
+        "work_mode": work_map.get(work_mode_code, f"模式({work_mode_code})"),
+        "charge_mode_code": charge_mode_code,
+        "charge_mode": charge_map.get(charge_mode_code, f"模式({charge_mode_code})")
+    }
+
+def store_telemetry(d):
+    try:
+        conn = get_db()
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(telemetry)").fetchall()]
+        for col_name, col_def in [
+            ("usable_kwh", "REAL DEFAULT 0.0"),
+            ("est_output_w", "REAL DEFAULT 0.0"),
+            ("mppt_eff", "REAL DEFAULT 0.0"),
+            ("est_rem_hours", "REAL DEFAULT 0.0"),
+        ]:
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE telemetry ADD COLUMN {col_name} {col_def}")
+
+        row_map = {
+            "ts": d["timestamp"],
+            "grid_voltage": d["grid_voltage"],
+            "grid_freq": d["grid_freq"],
+            "output_voltage": d["output_voltage"],
+            "output_freq": d["output_freq"],
+            "battery_voltage": d["battery_voltage"],
+            "battery_soc": d["battery_soc"],
+            "usable_kwh": d.get("usable_kwh", 0.0),
+            "est_output_w": d.get("est_output_w", round(INVERTER_RATED_W * max(0, d.get("load_percent", 0)) / 100.0, 1)),
+            "mppt_eff": d.get("mppt_eff", 0.0),
+            "est_rem_hours": d.get("est_rem_hours", 0.0),
+            "inv_charge_current": d["inv_charge_current"],
+            "ctrl_charge_current": d["ctrl_charge_current"],
+            "load_percent": d["load_percent"],
+            "inv_temp": d["inv_temp"],
+            "ctrl_temp": d["ctrl_temp"],
+            "pv_voltage": d["pv_voltage"],
+            "pv_current": d["pv_current"],
+            "pv_power": d["pv_power"],
+            "charge_mode_code": d["charge_mode_code"],
+        }
+        col_names = list(row_map.keys())
+        placeholders = ", ".join(["?"] * len(col_names))
+        conn.execute(
+            f"INSERT OR REPLACE INTO telemetry ({', '.join(col_names)}) VALUES ({placeholders})",
+            [row_map[c] for c in col_names]
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print("SQLite write error:", e)
+
+def send_rpc_command(ci_b64, source="系統", desc=""):
+    global last_cmd_sent_ts
+    if mqtt_client is None:
+        return False
+    topic = f"dtu/{DTU_ID}/sub/service/dev_rpc"
+    req = {
+        "c": 5, "t": rand_str(8), "s": rand_str(9), "i": 503,
+        "b": {"ci": ci_b64, "no": 0, "rs": 0}
+    }
+    payload = b"\x00" + json.dumps(req, separators=(",", ":")).encode("utf-8")
+    mqtt_client.publish(topic, payload, qos=0)
+    last_cmd_sent_ts = time.time()
+    if desc:
+        add_log(source, f"下發指令：{desc}")
+    return True
+
+def request_immediate_poll():
+    if mqtt_client is None:
+        return False
+    topic = f"dtu/{DTU_ID}/sub/service/dev_rpc"
+    req = {"c": 5, "t": rand_str(8), "s": rand_str(9), "i": 501, "b": {}}
+    payload = b"\x00" + json.dumps(req, separators=(",", ":")).encode("utf-8")
+    mqtt_client.publish(topic, payload, qos=0)
+    return True
+
+def on_mqtt_connect(client, userdata, flags, reason_code, properties):
+    print(f"[MQTT] Connected: {reason_code}")
+    client.subscribe(f"dtu/{DTU_ID}/pub/#")
+
+def on_mqtt_message(client, userdata, msg):
+    try:
+        raw_str = msg.payload[1:].decode("utf-8", errors="ignore") if msg.payload.startswith(b"\x00") else msg.payload.decode("utf-8", errors="ignore")
+        data = json.loads(raw_str)
+    except Exception:
+        return
+
+    # 1. 自動回覆 ACK 保持 RWB1 在線
+    if "/pub/event/" in msg.topic and "c" in data and "t" in data and "i" in data:
+        reply_topic = msg.topic.replace("/pub/", "/sub/") + "_reply"
+        resp = {
+            "c": data["c"],
+            "t": data["t"],
+            "s": rand_str(9),
+            "i": data["i"] + 1,
+            "e": 0
+        }
+        client.publish(reply_topic, b"\x00" + json.dumps(resp, separators=(",", ":")).encode("utf-8"))
+
+    # 2. 處理 RPC 回覆
+    if "/pub/service/dev_rpc_reply" in msg.topic:
+        co = data.get("b", {}).get("co", "")
+        if co:
+            try:
+                dec = base64.b64decode(co)
+                if b"MAPAACK" in dec:
+                    with state_lock:
+                        latest_data["last_rpc_reply"] = "MAPAACK (寫入成功)"
+                        latest_data["last_rpc_time"] = datetime.datetime.now().strftime("%H:%M:%S")
+                    add_log("逆變器", "回覆 MAPAACK（模式切換成功）")
+                    # 切換成功後主動抓一次最新狀態
+                    threading.Timer(1.5, request_immediate_poll).start()
+            except Exception:
+                pass
+
+    # 3. 解析 VPHBQ 遙測數據
+    b = data.get("b", {})
+    co_list = []
+    if isinstance(b, dict):
+        if "co" in b and isinstance(b["co"], str):
+            co_list.append(b["co"])
+        if "ct" in b and isinstance(b["ct"], list):
+            for item in b["ct"]:
+                if isinstance(item, dict) and isinstance(item.get("co"), str):
+                    co_list.append(item["co"])
+
+    for co in co_list:
+        if co.startswith("VlBI"):
+            parsed = parse_vphbq(co)
+            if parsed:
+                with state_lock:
+                    latest_data.update(parsed)
+                store_telemetry(parsed)
+
+def start_mqtt():
+    global mqtt_client
+    mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    mqtt_client.on_connect = on_mqtt_connect
+    mqtt_client.on_message = on_mqtt_message
+    mqtt_client.reconnect_delay_set(min_delay=1, max_delay=30)
+    mqtt_client.connect_async(MQTT_HOST, MQTT_PORT, 60)
+    mqtt_client.loop_start()
+
+# ================= 兩段式時間電價排程器與資料清理 =================
+def parse_hhmm(s):
+    parts = s.strip().split(":")
+    return int(parts[0]) * 60 + int(parts[1])
+
+def is_in_windows(now_min, windows_str):
+    for seg in windows_str.split(","):
+        seg = seg.strip()
+        if "-" not in seg:
+            continue
+        try:
+            start_s, end_s = seg.split("-", 1)
+            st = parse_hhmm(start_s)
+            ed = parse_hhmm(end_s)
+            if st == ed:
+                continue
+            if st < ed:
+                if st <= now_min < ed:
+                    return True
+            else:  # 跨午夜，例如 22:30-07:30
+                if now_min >= st or now_min < ed:
+                    return True
+        except Exception:
+            continue
+    return False
+
+def evaluate_schedule(cfg, now_dt=None):
+    if now_dt is None:
+        now_dt = datetime.datetime.now()
+    now_ts = int(now_dt.timestamp())
+
+    # 檢查一鍵充電覆寫
+    one_click_until = int(float(cfg.get("one_click_until", "0")))
+    if one_click_until == -1 or one_click_until > now_ts:
+        rem = "手動持續中" if one_click_until == -1 else f"剩餘 {max(1, (one_click_until - now_ts)//60)} 分鐘"
+        return 1, f"一鍵充電覆寫 ({rem})"
+
+    if cfg.get("schedule_enabled") != "1":
+        return None, "自動排程未啟用"
+
+    # 判斷是否為假日
+    is_weekend = now_dt.weekday() >= 5  # 5=週六, 6=週日
+    is_holiday = (cfg.get("manual_holiday_mode") == "1") or (
+        cfg.get("weekend_is_holiday") == "1" and is_weekend
+    )
+
+    now_min = now_dt.hour * 60 + now_dt.minute
+    if is_holiday:
+        if cfg.get("holiday_all_day_charge") == "1":
+            return 1, "假日模式（全天離峰市電充電）"
+        if is_in_windows(now_min, cfg.get("holiday_windows", "")):
+            return 1, "假日模式（指定充電時段）"
+        return 3, "假日模式（非充電時段，僅太陽能）"
+
+    # 平日：依台灣電價分夏月 (6/1~9/30) 與非夏月
+    is_summer = 6 <= now_dt.month <= 9
+    season_name = "夏月" if is_summer else "非夏月"
+    win_str = cfg.get("summer_windows", "") if is_summer else cfg.get("nonsummer_windows", "")
+    if is_in_windows(now_min, win_str):
+        return 1, f"{season_name}平日離峰（市電充電）"
+    return 3, f"{season_name}平日尖峰（僅太陽能）"
+
+def scheduler_loop():
+    last_prune = 0
+    while True:
+        try:
+            now_ts = time.time()
+            # 每小時清理超過 30 天的歷史資料
+            if now_ts - last_prune > 3600:
+                cutoff = int(now_ts - 30 * 86400)
+                conn = get_db()
+                conn.execute("DELETE FROM telemetry WHERE ts < ?", (cutoff,))
+                conn.commit()
+                conn.close()
+                last_prune = now_ts
+
+            cfg = get_all_settings()
+            # 若一鍵充電已過期則自動歸零
+            oc_until = int(float(cfg.get("one_click_until", "0")))
+            if oc_until > 0 and oc_until <= int(now_ts):
+                save_settings({"one_click_until": "0"})
+                add_log("排程器", "一鍵充電時間結束，恢復原設定")
+                cfg["one_click_until"] = "0"
+
+            target_mode, reason = evaluate_schedule(cfg)
+            if target_mode in (1, 3):
+                with state_lock:
+                    cur_mode = latest_data["charge_mode_code"]
+                    last_seen = latest_data["timestamp"]
+                # 設備在線、目前模式不符目標、且距離上次下發超過 60 秒才重送
+                if last_seen > 0 and (now_ts - last_seen) < 300:
+                    if cur_mode != target_mode and (now_ts - last_cmd_sent_ts) > 60:
+                        cmd = CMD_GRID_ONLY if target_mode == 1 else CMD_SOLAR_ONLY
+                        mode_txt = "只用市電 (01)" if target_mode == 1 else "只用太陽能 (03)"
+                        send_rpc_command(cmd, source="自動排程", desc=f"切換為 {mode_txt}｜原因：{reason}")
+
+            try:
+                evaluate_peak_shave(cfg, tou_target_mode=target_mode, tou_reason=reason)
+            except Exception as e:
+                print("Peak shave error:", e)
+
+            try:
+                evaluate_smart_supply(cfg, tou_target_mode=target_mode)
+            except Exception as e:
+                print("Smart supply error:", e)
+
+            try:
+                check_and_push_alerts(cfg)
+            except Exception as e:
+                print("Alert push error:", e)
+        except Exception as e:
+            print("Scheduler error:", e)
+        time.sleep(20)
+
+
+
+# ================= 手冊故障與告警代碼繁中對照表 =================
+INVERTER_ERROR_CODES = {
+    21:  ("ALA", "逆變器通訊連線異常告警"),
+    33:  ("ALA", "太陽能輸入電壓過高告警"),
+    52:  ("ALA", "太陽能溫度感測器異常告警"),
+    53:  ("ALA", "太陽能控制器高溫告警"),
+    61:  ("ALA", "太陽能電流偵測訊號異常告警"),
+    231: ("ALA", "輸出異常告警"),
+    232: ("ALA", "記憶體晶片連線異常告警"),
+    233: ("ALA", "市電輸出異常告警"),
+    234: ("ALA", "電池電壓過高告警"),
+    235: ("ALA", "電池電壓過低告警"),
+    236: ("ALA", "機器負載異常告警"),
+    237: ("ALA", "逆變器過載告警"),
+    238: ("ALA", "逆變器過溫告警"),
+    239: ("ALA", "負載導致過溫告警"),
+    241: ("ALA", "記憶體晶片讀寫錯誤告警"),
+    242: ("ALA", "上位機軟體排程關機告警"),
+    244: ("ALA", "BMS 其他故障告警"),
+    245: ("ALA", "BMS 通訊異常告警"),
+    246: ("ALA", "BMS 充電過流告警"),
+    247: ("ALA", "BMS 放電過流告警"),
+    248: ("ALA", "BMS 電池高溫告警"),
+    249: ("ALA", "BMS 電池低溫告警"),
+    36:  ("FAL", "太陽能控制器高溫故障"),
+    102: ("FAL", "逆變器過載關機故障"),
+    104: ("FAL", "輸出異常故障"),
+    105: ("FAL", "負載異常故障"),
+    106: ("FAL", "逆變器過溫故障"),
+    123: ("FAL", "負載導致過溫故障"),
+    134: ("FAL", "電池電壓過低故障"),
+    135: ("FAL", "電池電壓過高故障"),
+    151: ("FAL", "市電輸出異常故障"),
+    152: ("FAL", "溫度感測器連線故障"),
+    162: ("FAL", "上位機軟體排程關機故障"),
+    169: ("FAL", "電流偵測訊號故障"),
+}
+
+def translate_error_code(err_code):
+    try:
+        c = int(err_code)
+    except (TypeError, ValueError):
+        return None
+    if c <= 0:
+        return None
+    if c in INVERTER_ERROR_CODES:
+        lvl, zh = INVERTER_ERROR_CODES[c]
+        tag = "故障" if lvl == "FAL" else "告警"
+        return {"level": lvl, "code": c, "msg": f"[{lvl} {c:03d}] {zh}（{tag}）"}
+    return {"level": "ALA", "code": c, "msg": f"[CODE {c}] 未知逆變器異常代碼"}
+
+# ================= 即時故障推播引擎 (ntfy) =================
+last_alert_msgs = set()
+alert_initialized = False
+
+def send_ntfy_push(url, title_ascii, body_text, priority="high", tags="warning"):
+    ok_url, reason = _validate_ntfy_url(url)
+    if not ok_url:
+        print(f"ntfy push blocked ({reason}): {url}")
+        return False
+    try:
+        req = urllib.request.Request(
+            url,
+            data=body_text.encode("utf-8"),
+            method="POST",
+            headers={
+                "Title": title_ascii,
+                "Priority": priority,
+                "Tags": tags,
+                "Content-Type": "text/plain; charset=utf-8",
+            },
+        )
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        with opener.open(req, timeout=10) as resp:
+            return resp.status < 300
+    except Exception as e:
+        print("ntfy push error:", e)
+        return False
+
+def check_and_push_alerts(cfg):
+    global last_alert_msgs, alert_initialized
+    with state_lock:
+        data = dict(latest_data)
+    if data["timestamp"] == 0:
+        return
+    alerts = list(evaluate_alerts(data, cfg))
+    for k in ("fault_code", "alarm_code", "error_code"):
+        tr = translate_error_code(data.get(k))
+        if tr:
+            alerts.append(tr)
+    cur_msgs = {a["msg"] for a in alerts}
+    if not alert_initialized:
+        last_alert_msgs = cur_msgs
+        alert_initialized = True
+        return
+    new_msgs = cur_msgs - last_alert_msgs
+    resolved_msgs = last_alert_msgs - cur_msgs
+    last_alert_msgs = cur_msgs
+
+    if cfg.get("ntfy_enabled") != "1":
+        return
+    url = str(cfg.get("ntfy_url", "")).strip()
+    if not url:
+        return
+
+    if new_msgs:
+        body = "【太陽能系統故障警報】\n" + "\n".join(sorted(new_msgs))
+        is_fal = any("[FAL " in m for m in new_msgs)
+        prio = "urgent" if is_fal else "high"
+        title = "Solar Inverter FAULT" if is_fal else "Solar Inverter Alarm"
+        if send_ntfy_push(url, title, body, priority=prio, tags="rotating_light,zap"):
+            add_log("即時推播", "已發送故障警報通知至手機")
+    elif resolved_msgs and not cur_msgs:
+        body = "【太陽能系統恢復正常】\n先前所有故障告警均已解除。"
+        if send_ntfy_push(url, "Solar System Normal", body, priority="default", tags="white_check_mark"):
+            add_log("即時推播", "已發送系統恢復正常通知")
+
+
+# ================= 削峰放電排程引擎 =================
+CMD_MODE_UTI = "Q1NQQQpDU0lQQU0CAAED"  # [02] 01: 市電優先 (UTI)
+CMD_MODE_SOL = "Q1NQQQpDU0lQQU0CAAIE"  # [02] 02: 太陽能優先 (SOL)
+CMD_MODE_SBU = "Q1NQQQpDU0lQQU0CAAMF"  # [02] 03: 電池優先 (SBU)
+
+last_peak_state = None
+last_peak_work_mode = None
+peak_protected_locked = False
+peak_protected_reason = ""
+standby_uti_locked = False
+last_peak_cfg_sig = None
+peak_shave_runtime = {"state": "disabled", "text": "未啟用"}
+
+def _in_time_window(now_hm, start_hm, end_hm):
+    if start_hm <= end_hm:
+        return start_hm <= now_hm < end_hm
+    return now_hm >= start_hm or now_hm < end_hm
+
+def evaluate_peak_shave(cfg, tou_target_mode=None, tou_reason=""):
+    global last_peak_state, last_peak_work_mode, last_work_mode_cmd_ts
+    global peak_protected_locked, peak_protected_reason, standby_uti_locked, last_peak_cfg_sig
+    global peak_shave_runtime
+
+    if tou_target_mode is None:
+        tou_target_mode, tou_reason = evaluate_schedule(cfg)
+
+    with state_lock:
+        data = dict(latest_data)
+    now_ts = time.time()
+    cur_work_code = int(data.get("work_mode_code", 0) or 0)
+    is_online = data.get("timestamp", 0) > 0 and (now_ts - data.get("timestamp", 0)) < 300
+
+    # 離峰填谷充電中（或一鍵充電中）：強制維持 UTI（市電優先），確保不論有無微弱太陽能皆走市電旁路專心充電、不誤放電池
+    if tou_target_mode == 1 and is_online and cur_work_code != 1 and (now_ts - last_work_mode_cmd_ts) > 60:
+        send_rpc_command(CMD_MODE_UTI, source="削峰填谷", desc=f"離峰填谷保護：切換市電優先 (UTI)｜{tou_reason}")
+        last_work_mode_cmd_ts = now_ts
+        last_peak_work_mode = "UTI"
+
+    if cfg.get("peak_shave_enabled", "0") != "1":
+        peak_protected_locked = False
+        peak_protected_reason = ""
+        standby_uti_locked = False
+        if last_peak_work_mode == "SBU" and is_online and cur_work_code == 3 and (now_ts - last_work_mode_cmd_ts) > 60:
+            send_rpc_command(CMD_MODE_SOL, source="削峰填谷", desc="關閉削峰放電，切回太陽能優先 (SOL)")
+            last_work_mode_cmd_ts = now_ts
+            last_peak_work_mode = "SOL"
+        peak_shave_runtime = {"state": "disabled", "text": "未啟用"}
+        last_peak_state = "disabled"
+        return
+
+    if data.get("timestamp", 0) == 0:
+        return
+
+    from datetime import datetime
+    now_hm = datetime.now().strftime("%H:%M")
+    start_hm = cfg.get("peak_shave_start", "16:00").strip() or "16:00"
+    end_hm = cfg.get("peak_shave_end", "22:00").strip() or "22:00"
+    try:
+        min_soc = float(cfg.get("peak_shave_min_soc", "50"))
+    except ValueError:
+        min_soc = 50.0
+    try:
+        min_v12 = float(cfg.get("peak_shave_min_volt_12v", "12.0"))
+    except ValueError:
+        min_v12 = 12.0
+    min_v48 = round(min_v12 * 4.0, 1)
+    # 待機低電保護回復門檻（加遲滯區間避免在門檻邊界反覆切換）
+    recover_soc = min(90.0, min_soc + 15.0)
+    recover_v48 = round(min_v48 + 1.5, 1)
+
+    # 修改削峰參數並儲存時，自動解除當次保護鎖定以利重新測試或啟用
+    cfg_sig = (start_hm, end_hm, min_soc, min_v12)
+    if last_peak_cfg_sig is not None and cfg_sig != last_peak_cfg_sig:
+        peak_protected_locked = False
+        peak_protected_reason = ""
+        standby_uti_locked = False
+    last_peak_cfg_sig = cfg_sig
+
+    cur_soc = float(data.get("battery_soc", 0))
+    cur_v = float(data.get("battery_voltage", 0))
+    is_low_batt = (cur_soc <= min_soc) or (cur_v > 10 and cur_v <= min_v48)
+    is_recovered = (cur_soc >= recover_soc) and (cur_v >= recover_v48)
+
+    if tou_target_mode == 1:
+        peak_protected_locked = False
+        peak_protected_reason = ""
+        standby_uti_locked = False
+        new_state = "valley_fill"
+        text = f"離峰填谷充電中 UTI（市電旁路＋充電不放電｜{tou_reason}）"
+        target_mode = "UTI"
+    elif not _in_time_window(now_hm, start_hm, end_hm):
+        peak_protected_locked = False
+        peak_protected_reason = ""
+        # 非尖峰時段：若電池低於保護門檻，強制切 UTI（市電優先）停止放電並讓太陽能專心回充，避免 SOL 在微弱日照下繼續拖垮電池
+        if is_low_batt:
+            standby_uti_locked = True
+        elif standby_uti_locked and is_recovered:
+            standby_uti_locked = False
+
+        if standby_uti_locked:
+            new_state = "standby_charge"
+            text = f"待機蓄電保護中 UTI（電池 {cur_v:.1f}V / {cur_soc:.0f}%，回充至 ≥{recover_v48:.1f}V 且 ≥{recover_soc:.0f}% 再切 SOL）"
+            target_mode = "UTI"
+        else:
+            new_state = "standby"
+            text = f"待機中 SOL（尖峰削峰 {start_hm}~{end_hm}，日照充足優先供電）"
+            target_mode = "SOL"
+    elif peak_protected_locked:
+        new_state = "protected"
+        text = f"保護鎖定切回市電 UTI（{peak_protected_reason}，離開時段後自動解除）"
+        target_mode = "UTI"
+    elif is_low_batt:
+        reason = []
+        if cur_soc <= min_soc:
+            reason.append(f"SOC {cur_soc:.0f}% ≤ {min_soc:.0f}%")
+        if cur_v > 10 and cur_v <= min_v48:
+            reason.append(f"電壓 {cur_v:.1f}V ≤ {min_v48:.1f}V ({min_v12:.1f}V×4)")
+        peak_protected_locked = True
+        peak_protected_reason = " / ".join(reason)
+        new_state = "protected"
+        text = f"保護鎖定切回市電 UTI（{peak_protected_reason}，離開時段後自動解除）"
+        target_mode = "UTI"
+    else:
+        standby_uti_locked = False
+        new_state = "active"
+        text = f"削峰電池供電中 SBU（門檻 SOC>{min_soc:.0f}% 且 電壓>{min_v48:.1f}V）"
+        target_mode = "SBU"
+
+    peak_shave_runtime = {"state": new_state, "text": text}
+
+    # 直接以逆變器實際回報的 work_mode_code 驗證是否需要切換（重啟服務後仍能可靠同步）
+    mode_to_code = {"UTI": 1, "SOL": 2, "SBU": 3}
+    mode_to_cmd = {"UTI": CMD_MODE_UTI, "SOL": CMD_MODE_SOL, "SBU": CMD_MODE_SBU}
+    mode_to_zh = {"UTI": "市電優先 (UTI)", "SOL": "太陽能優先 (SOL)", "SBU": "電池優先 (SBU)"}
+    want_code = mode_to_code.get(target_mode, 2)
+
+    if is_online and (now_ts - last_work_mode_cmd_ts) > 60:
+        if cur_work_code != want_code:
+            send_rpc_command(mode_to_cmd[target_mode], source="削峰填谷", desc=f"切換{mode_to_zh[target_mode]}｜{text}")
+            last_work_mode_cmd_ts = now_ts
+            last_peak_work_mode = target_mode
+        else:
+            last_peak_work_mode = target_mode
+
+    if last_peak_state != new_state:
+        prev = last_peak_state
+        last_peak_state = new_state
+        if prev is not None:
+            add_log("削峰填谷", text)
+            if cfg.get("peak_shave_notify", "1") == "1" and cfg.get("ntfy_enabled") == "1" and cfg.get("ntfy_url", "").strip():
+                if new_state == "active":
+                    send_ntfy_push(cfg["ntfy_url"].strip(), "Peak Shaving Start", "【削峰放電啟動 (SBU)】\n" + text, priority="default", tags="battery")
+                elif new_state == "protected":
+                    send_ntfy_push(cfg["ntfy_url"].strip(), "Peak Shaving Protected", "【削峰保護觸發 (切回 UTI)】\n" + text, priority="high", tags="warning")
+                elif new_state == "standby_charge":
+                    send_ntfy_push(cfg["ntfy_url"].strip(), "Battery Protect (UTI)", "【待機低電保護 (切回 UTI 蓄電)】\n" + text, priority="default", tags="shield")
+                elif new_state in ("standby", "valley_fill") and prev == "active":
+                    send_ntfy_push(cfg["ntfy_url"].strip(), "Peak Shaving End", "【削峰時段結束】\n" + text, priority="default", tags="white_check_mark")
+
+
+# ================= 智慧供電模式自動切換 ([02] UTI <-> SOL) =================
+smart_supply_runtime = {"state": "disabled", "text": "未啟用"}
+_smart_low_batt_locked = False
+_smart_overload_hits = 0
+_smart_last_switch_ts = 0
+_smart_last_state = None
+
+def evaluate_smart_supply(cfg, tou_target_mode=None):
+    global smart_supply_runtime, last_work_mode_cmd_ts
+    global _smart_low_batt_locked, _smart_overload_hits, _smart_last_switch_ts, _smart_last_state
+
+    if cfg.get("smart_supply_enabled", "1") != "1":
+        _smart_low_batt_locked = False
+        _smart_overload_hits = 0
+        smart_supply_runtime = {"state": "disabled", "text": "未啟用（交由逆變器自行切換）"}
+        _smart_last_state = "disabled"
+        return
+
+    # 若削峰填谷正在主動接管（離峰填谷充電或尖峰削峰放電中），禮讓削峰填谷引擎
+    if tou_target_mode is None:
+        tou_target_mode, _ = evaluate_schedule(cfg)
+    if tou_target_mode == 1:
+        smart_supply_runtime = {"state": "yield_tou", "text": "離峰填谷充電中（維持 UTI 市電優先）"}
+        return
+    if cfg.get("peak_shave_enabled", "0") == "1" and peak_shave_runtime.get("state") in ("active", "protected", "valley_fill"):
+        smart_supply_runtime = {"state": "yield_peak", "text": "由削峰排程接管中"}
+        return
+
+    with state_lock:
+        data = dict(latest_data)
+    now_ts = time.time()
+    if data.get("timestamp", 0) == 0 or (now_ts - data.get("timestamp", 0)) >= 300:
+        return
+
+    try:
+        min_soc = float(cfg.get("smart_min_soc", "60"))
+    except ValueError:
+        min_soc = 60.0
+    try:
+        min_pv_w = float(cfg.get("smart_min_pv_w", "300"))
+    except ValueError:
+        min_pv_w = 300.0
+    try:
+        max_disch_w = float(cfg.get("smart_max_disch_w", "250"))
+    except ValueError:
+        max_disch_w = 250.0
+    try:
+        hold_sec = max(60, int(float(cfg.get("smart_hold_sec", "180"))))
+    except ValueError:
+        hold_sec = 180
+
+    cur_work_code = int(data.get("work_mode_code", 0) or 0)
+    cur_soc = float(data.get("battery_soc", 0) or 0)
+    cur_v = float(data.get("battery_voltage", 0) or 0)
+    pv_w = float(data.get("pv_power", 0) or 0)
+    est_w = float(data.get("est_output_w", 0) or 0)
+    is_bypass = bool(data.get("is_bypass", False))
+    net_disch_w = max(0.0, est_w - pv_w) if (not is_bypass) else 0.0
+
+    recover_soc = min(92.0, min_soc + 10.0)
+    if cur_soc <= min_soc or (cur_v > 10.0 and cur_v <= 48.0):
+        _smart_low_batt_locked = True
+    elif _smart_low_batt_locked and cur_soc >= recover_soc and cur_v >= 49.0:
+        _smart_low_batt_locked = False
+
+    if (not is_bypass) and net_disch_w > max_disch_w:
+        _smart_overload_hits += 1
+    else:
+        _smart_overload_hits = 0
+
+    target_mode = None
+    if _smart_low_batt_locked:
+        target_mode = "UTI"
+        new_state = "uti_low_batt"
+        text = f"市電保護 UTI（電量 {cur_soc:.0f}% / {cur_v:.1f}V，回充至 ≥{recover_soc:.0f}% 再啟用太陽能）"
+    elif _smart_overload_hits >= 2:
+        target_mode = "UTI"
+        new_state = "uti_pv_short"
+        text = f"太陽能不足改走市電 UTI（PV {pv_w:.0f}W < 負載 {est_w:.0f}W，避免抽乾電池）"
+    elif pv_w < 30.0:
+        target_mode = "UTI"
+        new_state = "uti_no_pv"
+        text = f"無日照走市電旁路 UTI（保留電池電量 {cur_soc:.0f}%）"
+    elif cur_work_code != 2:
+        # 目前在 UTI/SBU，只有日照充足且足以支撐大部分負載、並過冷卻期才切 SOL
+        if pv_w >= min_pv_w and pv_w >= (est_w * 0.75):
+            if (now_ts - _smart_last_switch_ts) >= hold_sec:
+                target_mode = "SOL"
+                new_state = "sol_active"
+                text = f"日照充足啟用太陽能 SOL（PV {pv_w:.0f}W / 負載 {est_w:.0f}W）"
+            else:
+                rem = int(hold_sec - (now_ts - _smart_last_switch_ts))
+                new_state = "uti_cooldown"
+                text = f"市電旁路 UTI（日照已達 {pv_w:.0f}W，防抖動倒數 {rem} 秒後切 SOL）"
+        else:
+            target_mode = "UTI"
+            new_state = "uti_pv_charge"
+            text = f"市電供電＋太陽能充電 UTI（PV {pv_w:.0f}W 尚低於負載 {est_w:.0f}W，不抽電池）"
+    else:
+        # 已在 SOL 且未超載、未低電
+        new_state = "sol_active"
+        text = f"太陽能供電中 SOL（PV {pv_w:.0f}W / 負載 {est_w:.0f}W，電池 {cur_soc:.0f}%）"
+
+    smart_supply_runtime = {"state": new_state, "text": text}
+
+    if target_mode == "UTI" and cur_work_code != 1 and (now_ts - last_work_mode_cmd_ts) > 60:
+        send_rpc_command(CMD_MODE_UTI, source="智慧供電", desc=f"切換市電優先 (UTI)｜{text}")
+        last_work_mode_cmd_ts = now_ts
+        _smart_last_switch_ts = now_ts
+    elif target_mode == "SOL" and cur_work_code != 2 and (now_ts - last_work_mode_cmd_ts) > 60:
+        send_rpc_command(CMD_MODE_SOL, source="智慧供電", desc=f"切換太陽能優先 (SOL)｜{text}")
+        last_work_mode_cmd_ts = now_ts
+        _smart_last_switch_ts = now_ts
+
+    if _smart_last_state != new_state:
+        prev = _smart_last_state
+        _smart_last_state = new_state
+        if prev is not None and new_state in ("uti_low_batt", "uti_pv_short", "sol_active"):
+            add_log("智慧供電", text)
+
+# ================= 故障偵測引擎 =================
+def evaluate_alerts(data, cfg):
+    alerts = []
+    now_ts = int(time.time())
+    offline_sec = int(float(cfg.get("alert_offline_sec", "180")))
+    inv_temp_lim = float(cfg.get("alert_inv_temp", "60"))
+    ctrl_temp_lim = float(cfg.get("alert_ctrl_temp", "65"))
+    batt_low_v = float(cfg.get("alert_batt_low_v", "47.0"))
+
+    if data["timestamp"] == 0:
+        alerts.append({"level": "danger", "msg": "尚未收到 RWB1 採集器封包，請確認連線狀態"})
+        return alerts
+
+    gap = now_ts - data["timestamp"]
+    if gap > offline_sec:
+        alerts.append({"level": "danger", "msg": f"系統離線警告：已超過 {gap} 秒未收到逆變器數據"})
+
+    if data["inv_temp"] >= inv_temp_lim:
+        alerts.append({"level": "danger", "msg": f"逆變器高溫警報：目前 {data['inv_temp']} °C（門檻 {inv_temp_lim} °C）"})
+    if data["ctrl_temp"] >= ctrl_temp_lim:
+        alerts.append({"level": "danger", "msg": f"控制器高溫警報：目前 {data['ctrl_temp']} °C（門檻 {ctrl_temp_lim} °C）"})
+    if 0 < data["battery_voltage"] <= batt_low_v:
+        alerts.append({"level": "warning", "msg": f"電池低電壓警示：目前 {data['battery_voltage']} V（門檻 {batt_low_v} V）"})
+    if data["load_percent"] >= 90:
+        alerts.append({"level": "warning", "msg": f"高負載警示：目前負載達 {data['load_percent']} %"})
+    if data["inv_status_code"] not in (0, 20):
+        alerts.append({"level": "warning", "msg": f"逆變器狀態碼異常：{data['inv_status_code']}"})
+    if data["ctrl_status_code"] not in (0, 20):
+        alerts.append({"level": "warning", "msg": f"控制器狀態碼異常：{data['ctrl_status_code']}"})
+    return alerts
+
+# ================= 登入驗證與寄信 =================
+def login_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if "user_id" not in session:
+            if request.path.startswith("/api/"):
+                return jsonify({"ok": False, "error": "未登入"}), 401
+            return redirect(url_for("login"))
+        return f(*args, **kwargs)
+    return decorated
+
+def send_reset_email(to_email, username, new_password, cfg):
+    host = cfg.get("smtp_host", "").strip()
+    port = int(cfg.get("smtp_port", "465"))
+    use_ssl = cfg.get("smtp_use_ssl", "1") == "1"
+    user = cfg.get("smtp_user", "").strip()
+    pw = cfg.get("smtp_pass", "").strip()
+    sender = cfg.get("smtp_from", "").strip() or user
+
+    if not host or not user or not pw:
+        raise ValueError("尚未完成 SMTP 寄信伺服器設定，請先於系統設定中填入 SMTP 資訊")
+
+    body = (
+        f"您好 {username}：\n\n"
+        f"您的太陽能離線監控系統密碼已重設。\n"
+        f"新的臨時密碼為：{new_password}\n\n"
+        f"請盡速使用此密碼登入，並於「帳號與系統設定」中修改為您的自訂密碼。"
+    )
+    msg = MIMEText(body, "plain", "utf-8")
+    msg["Subject"] = "【太陽能監控系統】密碼重設通知"
+    msg["From"] = sender
+    msg["To"] = to_email
+
+    if use_ssl:
+        with smtplib.SMTP_SSL(host, port, timeout=15) as server:
+            server.login(user, pw)
+            server.sendmail(sender, [to_email], msg.as_string())
+    else:
+        with smtplib.SMTP(host, port, timeout=15) as server:
+            server.starttls()
+            server.login(user, pw)
+            server.sendmail(sender, [to_email], msg.as_string())
+
+# ================= 網頁與 API 路由 =================
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "GET":
+        return render_template("login.html", csrf_token=_get_csrf_token())
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+    conn = get_db()
+    user = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+    conn.close()
+    if user and check_password_hash(user["password_hash"], password):
+        session.clear()
+        session.permanent = True
+        session["user_id"] = user["id"]
+        session["username"] = user["username"]
+        session["csrf_token"] = secrets.token_hex(32)
+        return redirect(url_for("index"))
+    return render_template("login.html", error="帳號或密碼錯誤", csrf_token=_get_csrf_token())
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+@app.route("/api/forgot_password", methods=["POST"])
+def forgot_password():
+    payload = request.get_json(silent=True) or {}
+    username = payload.get("username", "").strip()
+    email = payload.get("email", "").strip()
+    conn = get_db()
+    user = conn.execute(
+        "SELECT * FROM users WHERE username = ? AND email = ?", (username, email)
+    ).fetchone()
+    if not user:
+        conn.close()
+        return jsonify({"ok": False, "error": "帳號與註冊信箱不符"}), 400
+
+    alphabet = string.ascii_letters + string.digits
+    new_pw = "".join(secrets.choice(alphabet) for _ in range(14))
+    cfg = get_all_settings()
+    try:
+        send_reset_email(user["email"], user["username"], new_pw, cfg)
+    except Exception as e:
+        conn.close()
+        print("forgot_password SMTP error:", e)
+        return jsonify({"ok": False, "error": "寄信失敗，請聯絡管理員檢查 SMTP 設定"}), 500
+
+    conn.execute(
+        "UPDATE users SET password_hash = ? WHERE id = ?",
+        (generate_password_hash(new_pw), user["id"])
+    )
+    conn.commit()
+    conn.close()
+    add_log("帳號安全", f"使用者 {username} 透過 Email 重設密碼")
+    return jsonify({"ok": True, "message": f"新密碼已寄送至 {email}"})
+
+@app.route("/")
+@login_required
+def index():
+    return render_template("index.html", username=session.get("username", "admin"), csrf_token=_get_csrf_token())
+
+
+@app.route("/manifest.json")
+def pwa_manifest():
+    return jsonify({
+        "name": "太陽能監控系統",
+        "short_name": "太陽能監控",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "background_color": "#0f172a",
+        "theme_color": "#0f172a",
+        "icons": [
+            {"src": "/pwa-icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "/pwa-icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}
+        ]
+    })
+
+@app.route("/api/alerts")
+@login_required
+def api_alerts_public():
+    cfg = get_all_settings()
+    token = request.args.get("token", "").strip()
+    if "user_id" not in session and (not token or token != cfg.get("app_alert_token", "")):
+        return jsonify({"ok": False, "error": "未授權"}), 401
+    with state_lock:
+        data = dict(latest_data)
+    alerts = evaluate_alerts(data, cfg)
+    return jsonify({
+        "ok": True,
+        "timestamp": data["timestamp"],
+        "time_str": data["time_str"],
+        "charge_mode": data["charge_mode"],
+        "battery_voltage": data["battery_voltage"],
+        "alerts": alerts
+    })
+
+@app.route("/api/test_push", methods=["POST"])
+@login_required
+def api_test_push():
+    payload = request.get_json(silent=True) or {}
+    cfg = get_all_settings()
+    url = (payload.get("ntfy_url") or cfg.get("ntfy_url", "")).strip()
+    if not url:
+        return jsonify({"ok": False, "error": "請先設定 ntfy 推播網址"}), 400
+    ok_url, url_err = _validate_ntfy_url(url)
+    if not ok_url:
+        return jsonify({"ok": False, "error": url_err}), 400
+    tr = translate_error_code(payload.get("code"))
+    if tr:
+        prio = "urgent" if tr["level"] == "FAL" else "high"
+        ok = send_ntfy_push(url, f"Solar {tr['level']} Test", f"【測試推播】\n{tr['msg']}", priority=prio, tags="rotating_light")
+    else:
+        ok = send_ntfy_push(url, "Solar Test Notification", "這是一則來自 GPLX6.3K 監控系統的測試通知。", priority="high", tags="bell")
+    if ok:
+        return jsonify({"ok": True, "message": "測試通知已送出，請檢查手機"})
+    return jsonify({"ok": False, "error": "推播發送失敗，請檢查網址與網路連線"}), 500
+
+
+@app.route("/api/peak_shave", methods=["POST"])
+@login_required
+def api_save_peak_shave():
+    payload = request.get_json(silent=True) or {}
+    allowed = [
+        "peak_shave_enabled",
+        "peak_shave_notify",
+        "peak_shave_start",
+        "peak_shave_end",
+        "peak_shave_min_soc",
+        "peak_shave_min_volt_12v",
+    ]
+    conn = get_db()
+    for k in allowed:
+        if k in payload:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                (k, str(payload[k]).strip())
+            )
+    conn.commit()
+    conn.close()
+    add_log("削峰排程", "更新削峰放電設定")
+    evaluate_peak_shave(get_all_settings())
+    return jsonify({
+        "ok": True,
+        "message": "削峰設定已儲存",
+        "peak_shave": peak_shave_runtime
+    })
+
+def _get_tariff_rate_at(ts: int, cfg: dict):
+    dt = datetime.datetime.fromtimestamp(ts)
+    is_summer = 6 <= dt.month <= 9
+    is_weekend = dt.weekday() >= 5
+    is_holiday = (cfg.get("weekend_is_holiday") == "1" and is_weekend)
+    now_min = dt.hour * 60 + dt.minute
+    if is_holiday and cfg.get("holiday_all_day_charge") == "1":
+        is_offpeak = True
+    elif is_holiday:
+        is_offpeak = is_in_windows(now_min, cfg.get("holiday_windows", ""))
+    else:
+        win_str = cfg.get("summer_windows", "") if is_summer else cfg.get("nonsummer_windows", "")
+        is_offpeak = is_in_windows(now_min, win_str)
+
+    if is_summer:
+        rate = float(cfg.get("tariff_summer_offpeak", "2.06")) if is_offpeak else float(cfg.get("tariff_summer_peak", "5.16"))
+    else:
+        rate = float(cfg.get("tariff_nonsummer_offpeak", "1.99")) if is_offpeak else float(cfg.get("tariff_nonsummer_peak", "4.93"))
+    return rate, (not is_offpeak)
+
+@app.route("/api/tou_stats")
+@login_required
+def api_tou_stats():
+    cfg = get_all_settings()
+    try:
+        days = max(1, min(30, int(request.args.get("days", "30"))))
+    except ValueError:
+        days = 30
+    since_ts = int(time.time()) - days * 86400
+
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT ts, grid_voltage, output_voltage, battery_voltage, battery_soc, "
+        "inv_charge_current, ctrl_charge_current, load_percent, est_output_w, pv_power, charge_mode_code "
+        "FROM telemetry WHERE ts >= ? ORDER BY ts ASC",
+        (since_ts,)
+    ).fetchall()
+    inv_params = get_inverter_params()
+    conn.close()
+
+    try:
+        grid_chg_pct = int(float(inv_params.get("grid_charge_current_pct", "10")))
+    except ValueError:
+        grid_chg_pct = 10
+
+    sessions = []
+    cur_sess = None
+    total_pv_kwh = 0.0
+    total_pv_saved = 0.0
+
+    def _close_session(sess):
+        if not sess:
+            return
+        dur_sec = max(60, sess["end_ts"] - sess["start_ts"])
+        if dur_sec < 120 and sess["kwh"] < 0.02:
+            return
+        sess["duration_min"] = round(dur_sec / 60.0, 1)
+        sess["start_str"] = datetime.datetime.fromtimestamp(sess["start_ts"]).strftime("%m-%d %H:%M")
+        sess["end_str"] = datetime.datetime.fromtimestamp(sess["end_ts"]).strftime("%m-%d %H:%M")
+        sess["kwh"] = round(sess["kwh"], 3)
+        sess["amount_ntd"] = round(sess["amount_ntd"], 2)
+        sess["avg_rate"] = round(sess["amount_ntd"] / sess["kwh"], 2) if sess["kwh"] > 0.001 else round(sess["last_rate"], 2)
+        sessions.append(sess)
+
+    prev = None
+    for r in rows:
+        ts = int(r["ts"])
+        if prev is None:
+            prev = r
+            continue
+        dt = ts - int(prev["ts"])
+        if dt <= 0 or dt > 300:
+            if cur_sess and (ts - cur_sess["end_ts"]) > 300:
+                _close_session(cur_sess)
+                cur_sess = None
+            prev = r
+            continue
+
+        rate, is_peak = _get_tariff_rate_at(ts, cfg)
+        grid_v = float(r["grid_voltage"] or 0)
+        out_v = float(r["output_voltage"] or 0)
+        batt_v = float(r["battery_voltage"] or 0)
+        soc = int(r["battery_soc"] or 0)
+        inv_a = int(r["inv_charge_current"] or 0)
+        load_pct = int(r["load_percent"] or 0)
+        est_w = float(r["est_output_w"] or 0)
+        pv_w = float(r["pv_power"] or 0)
+        chg_code = int(r["charge_mode_code"] or 0)
+
+        if pv_w > 5.0:
+            dk = pv_w * (dt / 3600000.0)
+            total_pv_kwh += dk
+            total_pv_saved += dk * rate
+
+        expected_bypass_w = round((inv_a + 2.2) * out_v, 1)
+        is_bypass = (grid_v > 80 and out_v > 80) and (inv_a > 0 or abs(est_w - expected_bypass_w) <= 2.0)
+
+        ev_type = None
+        ev_kwh = 0.0
+        if is_bypass and chg_code in (1, 2) and inv_a > 0:
+            ev_type = "valley_fill"
+            # 估算市電對電池之交流充電功率（扣掉一般家用底載，滿電浮充約 50W）
+            if soc >= 99:
+                chg_ac_w = min(est_w, 60.0)
+            else:
+                taper = 1.0 if soc <= 85 else max(0.25, 1.0 - (soc - 85.0) / 20.0)
+                est_dc_a = (MAX_GRID_CHG_DC_A * max(5, min(100, grid_chg_pct)) / 100.0) * taper
+                chg_ac_w = min(est_w, (batt_v * est_dc_a) / 0.85)
+            ev_kwh = chg_ac_w * (dt / 3600000.0)
+        elif (not is_bypass) and load_pct > 0 and (est_w - pv_w) > 30.0:
+            ev_type = "peak_shave"
+            ev_kwh = (est_w - pv_w) * (dt / 3600000.0)
+
+        if ev_type:
+            if cur_sess and cur_sess["type"] == ev_type and (ts - cur_sess["end_ts"]) <= 300:
+                cur_sess["end_ts"] = ts
+                cur_sess["kwh"] += ev_kwh
+                cur_sess["amount_ntd"] += ev_kwh * rate
+                cur_sess["soc_end"] = soc
+                cur_sess["last_rate"] = rate
+                if is_peak:
+                    cur_sess["is_peak"] = True
+            else:
+                _close_session(cur_sess)
+                cur_sess = {
+                    "type": ev_type,
+                    "label": "填谷充電（市電）" if ev_type == "valley_fill" else "削峰放電（電池）",
+                    "start_ts": int(prev["ts"]),
+                    "end_ts": ts,
+                    "kwh": ev_kwh,
+                    "amount_ntd": ev_kwh * rate,
+                    "soc_start": int(prev["battery_soc"] or 0),
+                    "soc_end": soc,
+                    "is_peak": is_peak,
+                    "last_rate": rate,
+                }
+        else:
+            if cur_sess and (ts - cur_sess["end_ts"]) > 300:
+                _close_session(cur_sess)
+                cur_sess = None
+        prev = r
+
+    _close_session(cur_sess)
+
+    vf_list = [s for s in sessions if s["type"] == "valley_fill"]
+    ps_list = [s for s in sessions if s["type"] == "peak_shave"]
+    vf_kwh = round(sum(s["kwh"] for s in vf_list), 2)
+    vf_cost = round(sum(s["amount_ntd"] for s in vf_list), 2)
+    vf_min = round(sum(s["duration_min"] for s in vf_list), 1)
+    ps_kwh = round(sum(s["kwh"] for s in ps_list), 2)
+    ps_saved = round(sum(s["amount_ntd"] for s in ps_list), 2)
+    ps_min = round(sum(s["duration_min"] for s in ps_list), 1)
+
+    batt_cost = float(cfg.get("batt_pack_cost_ntd", "24000") or 24000)
+    cycle_life = max(50.0, float(cfg.get("batt_cycle_life", "450") or 450))
+    dep_per_kwh = round(batt_cost / (cycle_life * BATT_SAFE_KWH), 2)
+    total_dep_cost = round(ps_kwh * dep_per_kwh, 2)
+    net_bill_delta = round(ps_saved - vf_cost, 2)
+    net_with_dep = round(ps_saved - vf_cost - total_dep_cost, 2)
+
+    # 理論單度套利分析（非夏月／夏月）
+    rt_eff = 0.65  # 鉛酸市電充放電來回總效率約 65%
+    ns_peak = float(cfg.get("tariff_nonsummer_peak", "4.93"))
+    ns_off = float(cfg.get("tariff_nonsummer_offpeak", "1.99"))
+    sm_peak = float(cfg.get("tariff_summer_peak", "5.16"))
+    sm_off = float(cfg.get("tariff_summer_offpeak", "2.06"))
+    ns_spread = round(ns_peak - (ns_off / rt_eff), 2)
+    sm_spread = round(sm_peak - (sm_off / rt_eff), 2)
+
+    if dep_per_kwh > max(ns_spread, sm_spread):
+        verdict = (
+            f"以目前鉛酸電池折舊約 {dep_per_kwh:.1f} 元/度 計算，純市電「離峰充→尖峰放」每度電費淨省僅 "
+            f"{ns_spread:.2f}~{sm_spread:.2f} 元，遠低於電池折舊，純市電套利不划算；建議以「白天太陽能直供＋剩餘太陽能削峰」為主，市電僅作為備援補電。"
+        )
+    else:
+        verdict = (
+            f"每度電池折舊約 {dep_per_kwh:.1f} 元，低於峰谷套利淨差（{ns_spread:.2f}~{sm_spread:.2f} 元/度），具備正向經濟效益。"
+        )
+
+    return jsonify({
+        "ok": True,
+        "days": days,
+        "summary": {
+            "valley_fill_count": len(vf_list),
+            "valley_fill_min": vf_min,
+            "valley_fill_kwh": vf_kwh,
+            "valley_fill_cost_ntd": vf_cost,
+            "peak_shave_count": len(ps_list),
+            "peak_shave_min": ps_min,
+            "peak_shave_kwh": ps_kwh,
+            "peak_shave_saved_ntd": ps_saved,
+            "pv_kwh": round(total_pv_kwh, 2),
+            "pv_saved_ntd": round(total_pv_saved, 2),
+            "net_bill_delta_ntd": net_bill_delta,
+            "dep_per_kwh_ntd": dep_per_kwh,
+            "total_dep_cost_ntd": total_dep_cost,
+            "net_with_dep_ntd": net_with_dep,
+            "ns_spread_ntd": ns_spread,
+            "sm_spread_ntd": sm_spread,
+            "verdict": verdict,
+        },
+        "sessions": list(reversed(sessions[-50:])),
+    })
+
+@app.route("/api/status")
+@login_required
+def api_status():
+    cfg = get_all_settings()
+    with state_lock:
+        data = dict(latest_data)
+    alerts = evaluate_alerts(data, cfg)
+    target_mode, sched_reason = evaluate_schedule(cfg)
+    conn = get_db()
+    logs = [dict(r) for r in conn.execute("SELECT ts, source, message FROM action_logs ORDER BY id DESC LIMIT 15").fetchall()]
+    conn.close()
+    for l in logs:
+        l["time_str"] = datetime.datetime.fromtimestamp(l["ts"]).strftime("%m-%d %H:%M:%S")
+    return jsonify({
+        "peak_shave": peak_shave_runtime,
+        "smart_supply": smart_supply_runtime,
+        "ok": True,
+        "data": data,
+        "alerts": alerts,
+        "schedule_status": {
+            "enabled": cfg.get("schedule_enabled") == "1",
+            "target_mode": target_mode,
+            "reason": sched_reason,
+            "manual_holiday_mode": cfg.get("manual_holiday_mode") == "1",
+            "one_click_until": int(float(cfg.get("one_click_until", "0")))
+        },
+        "logs": logs
+    })
+
+@app.route("/api/history")
+@login_required
+def api_history():
+    rng = request.args.get("range", "day")
+    keys = [
+        "grid_voltage", "grid_freq", "output_voltage", "output_freq",
+        "battery_voltage", "battery_soc", "usable_kwh",
+        "inv_charge_current", "ctrl_charge_current",
+        "load_percent", "inv_temp", "ctrl_temp",
+        "pv_voltage", "pv_current", "pv_power",
+        "est_output_w", "mppt_eff", "est_rem_hours"
+    ]
+
+    if rng == "day":
+        date_str = request.args.get("date", "").strip()
+        try:
+            start_dt = datetime.datetime.strptime(date_str, "%Y-%m-%d")
+        except Exception:
+            now_dt = datetime.datetime.now()
+            start_dt = datetime.datetime(now_dt.year, now_dt.month, now_dt.day)
+            date_str = start_dt.strftime("%Y-%m-%d")
+
+        start_ts = int(start_dt.timestamp())
+        end_ts = start_ts + 86399  # 23:59:59
+
+        conn = get_db()
+        rows = conn.execute(
+            "SELECT * FROM telemetry WHERE ts >= ? AND ts <= ? ORDER BY ts ASC",
+            (start_ts, end_ts)
+        ).fetchall()
+        conn.close()
+
+        # 固定產生 00:00 ~ 23:59 共 1440 分鐘刻度，無資料或未來時段留白 (None)
+        labels = [f"{m // 60:02d}:{m % 60:02d}" for m in range(1440)]
+        series = {k: [None] * 1440 for k in keys}
+        for r in rows:
+            idx = (r["ts"] - start_ts) // 60
+            if 0 <= idx < 1440:
+                for k in keys:
+                    series[k][idx] = r[k]
+
+        return jsonify({
+            "ok": True,
+            "mode": "day",
+            "date": date_str,
+            "count": len(rows),
+            "history": {"labels": labels, "series": series}
+        })
+
+    # 多日檢視 (7d / 30d)
+    sec_map = {"7d": 7 * 86400, "30d": 30 * 86400}
+    span = sec_map.get(rng, 7 * 86400)
+    since_ts = int(time.time()) - span
+
+    conn = get_db()
+    rows = conn.execute("SELECT * FROM telemetry WHERE ts >= ? ORDER BY ts ASC", (since_ts,)).fetchall()
+    conn.close()
+
+    total = len(rows)
+    step = max(1, total // 360)
+    sampled = rows[::step]
+    if total > 0 and sampled[-1]["ts"] != rows[-1]["ts"]:
+        sampled.append(rows[-1])
+
+    result = {
+        "labels": [datetime.datetime.fromtimestamp(r["ts"]).strftime("%m/%d %H:%M") for r in sampled],
+        "series": {k: [r[k] for r in sampled] for k in keys}
+    }
+    return jsonify({"ok": True, "mode": rng, "count": total, "history": result})
+
+@app.route("/api/control", methods=["POST"])
+@login_required
+def api_control():
+    payload = request.get_json(silent=True) or {}
+    action = payload.get("action")
+    user = session.get("username", "admin")
+
+    if action == "poll":
+        request_immediate_poll()
+        return jsonify({"ok": True, "message": "已發送即時刷新請求"})
+
+    if action == "one_click_charge":
+        hours = float(payload.get("hours", 2))
+        until_ts = -1 if hours <= 0 else int(time.time() + hours * 3600)
+        save_settings({"one_click_until": str(until_ts)})
+        send_rpc_command(CMD_GRID_ONLY, source=user, desc=f"一鍵充電啟動 ({'持續' if hours <= 0 else f'{hours}小時'})")
+        return jsonify({"ok": True, "message": "已啟動一鍵充電（切換為只用市電）"})
+
+    if action == "cancel_one_click":
+        save_settings({"one_click_until": "0"})
+        cfg = get_all_settings()
+        target_mode, _ = evaluate_schedule(cfg)
+        if target_mode == 3 or target_mode is None:
+            send_rpc_command(CMD_SOLAR_ONLY, source=user, desc="取消一鍵充電，切回只用太陽能 (03)")
+        else:
+            add_log(user, "取消一鍵充電，交回排程管理")
+        return jsonify({"ok": True, "message": "已取消一鍵充電並恢復排程"})
+
+    if action == "set_mode":
+        mode = int(payload.get("mode", 3))
+        if mode == 1:
+            send_rpc_command(CMD_GRID_ONLY, source=user, desc="手動切換：只用市電 (01)")
+        elif mode == 3:
+            save_settings({"one_click_until": "0"})
+            send_rpc_command(CMD_SOLAR_ONLY, source=user, desc="手動切換：只用太陽能 (03)")
+        else:
+            return jsonify({"ok": False, "error": "不支援的模式"}), 400
+        return jsonify({"ok": True, "message": "指令已發送"})
+
+    return jsonify({"ok": False, "error": "未知操作"}), 400
+
+@app.route("/api/settings", methods=["GET", "POST"])
+@login_required
+def api_settings():
+    if request.method == "GET":
+        cfg = get_all_settings()
+        conn = get_db()
+        user = conn.execute("SELECT username, email FROM users WHERE id = ?", (session["user_id"],)).fetchone()
+        conn.close()
+        cfg["user_email"] = user["email"] if user else ""
+        # 隱藏已儲存的 SMTP 密碼明文與內部 token，前端留空即代表不變更
+        cfg["smtp_pass_set"] = "1" if cfg.get("smtp_pass") else "0"
+        cfg["smtp_pass"] = ""
+        cfg.pop("app_alert_token", None)
+        return jsonify({"ok": True, "settings": cfg})
+
+    payload = request.get_json(silent=True) or {}
+    allowed = set(DEFAULT_SETTINGS.keys()) - {"app_alert_token"}
+    updates = {}
+    for k, v in payload.items():
+        if k in allowed:
+            val_str = str(v).strip()
+            if k == "smtp_pass" and not val_str:
+                continue
+            if k == "ntfy_url" and val_str:
+                ok_url, url_err = _validate_ntfy_url(val_str)
+                if not ok_url:
+                    return jsonify({"ok": False, "error": url_err}), 400
+            if k == "smtp_port" and val_str:
+                try:
+                    p_int = int(val_str)
+                    if not (1 <= p_int <= 65535):
+                        raise ValueError()
+                except ValueError:
+                    return jsonify({"ok": False, "error": "SMTP Port 必須為 1~65535 的整數"}), 400
+            updates[k] = val_str
+    if updates:
+        save_settings(updates)
+        add_log(session.get("username", "admin"), "更新系統 / 排程設定")
+        if any(k.startswith("smart_") for k in updates):
+            evaluate_smart_supply(get_all_settings())
+
+    if "user_email" in payload and payload["user_email"].strip():
+        conn = get_db()
+        conn.execute("UPDATE users SET email = ? WHERE id = ?", (payload["user_email"].strip(), session["user_id"]))
+        conn.commit()
+        conn.close()
+
+    return jsonify({"ok": True, "message": "設定已儲存"})
+
+
+DEFAULT_INVERTER_PARAMS = {
+    "input_voltage_range": "寬範圍 (APL)",
+    "input_freq_range": "寬範圍 (HI)",
+    "work_mode": "太陽能優先 (SOL)",
+    "machine_charge_mode": "只用太陽能 (OSO)",
+    "grid_charge_current_pct": "10",
+    "solar_charge_current_pct": "100",
+    "bulk_charge_volt": "14.2",
+    "float_charge_volt": "13.5",
+    "cutoff_volt": "10.5",
+    "back_to_grid_volt": "12.0",
+    "back_to_inv_volt": "13.5",
+    "output_volt_110": "110",
+    "output_volt_220": "220",
+    "grid_sensitivity": "中速 (IDE)",
+    "output_freq": "60Hz",
+    "fault_restart": "開啟 (TE)",
+    "backlight_mode": "延時關閉 (LOD)",
+    "buzzer_mode": "開啟 (AON)",
+    "batt_cap_limit": "關閉 (OFF)",
+    "load_limit_func": "關閉 (OFF)",
+    "load_offline_alarm": "關閉 (OFF)",
+    "comm_baudrate": "2400",
+    "inv_output_mode": "0",
+    "startup_batt_volt": "11.5",
+    "low_batt_restart_volt": "13.0",
+    "battery_type": "密封鉛酸 (SEL)",
+    "bms_comm_switch": "關閉 (OFF)",
+    "low_batt_cutoff_soc": "10",
+    "back_to_grid_soc": "20",
+    "back_to_inv_soc": "95",
+    "low_batt_restart_soc": "50",
+    "low_batt_alarm_volt": "11.0",
+    "bms_protocol": "0",
+    "eco_mode": "關閉 (OFF)",
+}
+
+def get_inverter_params():
+    conn = get_db()
+    conn.execute("CREATE TABLE IF NOT EXISTS inverter_params (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    for k, v in DEFAULT_INVERTER_PARAMS.items():
+        conn.execute("INSERT OR IGNORE INTO inverter_params (key, value) VALUES (?, ?)", (k, v))
+    conn.commit()
+    rows = conn.execute("SELECT key, value FROM inverter_params").fetchall()
+    conn.close()
+    res = dict(DEFAULT_INVERTER_PARAMS)
+    for r in rows:
+        res[r["key"]] = r["value"]
+    return res
+
+
+# ================= 逆變器參數即時同步引擎 =================
+VPHBQ_PARAM_MAPS = {
+    "input_voltage_range": {"1": "窄範圍 (UPS)", "2": "寬範圍 (APL)"},
+    "input_freq_range": {"1": "窄範圍 (LO)", "2": "寬範圍 (HI)"},
+    "work_mode": {"1": "市電優先 (UTI)", "2": "太陽能優先 (SOL)", "3": "電池優先 (SBU)"},
+    "machine_charge_mode": {"1": "只用市電 (01)", "2": "混合充電 (SNU)", "3": "只用太陽能 (OSO)"},
+    "grid_sensitivity": {"1": "高速 (HI)", "2": "中速 (IDE)", "3": "低速 (LO)"},
+    "output_freq": {"1": "50Hz", "2": "60Hz"},
+    "fault_restart": {"1": "開啟 (TE)", "2": "關閉 (TD)"},
+    "backlight_mode": {"1": "常亮 (LON)", "2": "常暗 (LOF)", "3": "延時關閉 (LOD)"},
+    "buzzer_mode": {"1": "開啟 (AON)", "2": "關閉 (AOF)"},
+    "batt_cap_limit": {"1": "關閉 (OFF)", "2": "開啟 (ON)"},
+    "load_limit_func": {"1": "關閉 (OFF)", "2": "開啟 (ON)"},
+    "load_offline_alarm": {"1": "關閉 (OFF)", "2": "開啟 (ON)"},
+    "comm_baudrate": {"0": "2400", "1": "4800", "2": "9600"},
+    "inv_output_mode": {"0": "0", "1": "1"},
+    "battery_type": {
+        "1": "密封鉛酸 (SEL)", "2": "膠體 (GEL)", "3": "富液 (FLD)",
+        "4": "自訂 (USER)", "5": "三元鋰 (TER)", "6": "磷酸鐵鋰 (LIF)", "7": "磷酸鐵鋰2 (LFP)"
+    },
+    "bms_comm_switch": {"1": "關閉 (OFF)", "2": "開啟 (ON)"},
+    "bms_protocol": {"0": "0", "1": "1", "2": "2", "3": "3"},
+    "eco_mode": {"0": "關閉 (OFF)", "1": "開啟 (ON)"},
+}
+
+def build_csipam_cmd(param_id: int, val: int) -> str:
+    hi = (val >> 8) & 0xFF
+    lo = val & 0xFF
+    chk = (param_id + hi + lo) & 0xFF
+    raw = b"CSPA\nCSIPAM" + bytes([param_id & 0xFF, hi, lo, chk])
+    return base64.b64encode(raw).decode("ascii")
+
+# 支援 CSIPAM 遠端寫入的參數定義 ([00]~[31] 與 [ECO])
+CSIPAM_PARAM_SPECS = {
+    "input_voltage_range": ("enum", 0, {"窄範圍 (UPS)": 1, "寬範圍 (APL)": 2}, "[00] 輸入電壓範圍"),
+    "input_freq_range": ("enum", 1, {"窄範圍 (LO)": 1, "寬範圍 (HI)": 2}, "[01] 輸入頻率範圍"),
+    "work_mode": ("enum", 2, {"市電優先 (UTI)": 1, "太陽能優先 (SOL)": 2, "電池優先 (SBU)": 3}, "[02] 工作模式"),
+    "machine_charge_mode": ("enum", 3, {"只用市電 (01)": 1, "混合充電 (SNU)": 2, "只用太陽能 (OSO)": 3}, "[03] 機器充電模式"),
+    "grid_charge_current_pct": ("int", 4, (10, 100), "[04] 市電充電電流 (%)"),
+    "solar_charge_current_pct": ("int", 5, (20, 100), "[05] 太陽能充電比例 (%)"),
+    "bulk_charge_volt": ("volt10", 6, (12.0, 16.5), "[06] 強充電壓 (V)"),
+    "float_charge_volt": ("volt10", 7, (12.0, 16.5), "[07] 浮充電壓 (V)"),
+    "cutoff_volt": ("volt10", 8, (9.0, 13.5), "[08] 鎖機電壓 (V)"),
+    "back_to_grid_volt": ("volt10", 9, (10.0, 14.5), "[09] 返回市電電壓 (V)"),
+    "back_to_inv_volt": ("volt10", 10, (11.5, 15.5), "[10] 返回逆變電壓 (V)"),
+    "output_volt_110": ("volt2x", 11, (100, 120), "[11] 輸出電壓 110V"),
+    "output_volt_220": ("int", 11, (200, 240), "[11] 輸出電壓 220V"),
+    "grid_sensitivity": ("enum", 12, {"高速 (HI)": 1, "中速 (IDE)": 2, "低速 (LO)": 3}, "[12] 市電靈敏度"),
+    "output_freq": ("enum", 13, {"50Hz": 1, "60Hz": 2}, "[13] 輸出頻率"),
+    "fault_restart": ("enum", 14, {"開啟 (TE)": 1, "關閉 (TD)": 2}, "[14] 故障重啟"),
+    "backlight_mode": ("enum", 15, {"常亮 (LON)": 1, "常暗 (LOF)": 2, "延時關閉 (LOD)": 3}, "[15] 背光模式"),
+    "buzzer_mode": ("enum", 16, {"開啟 (AON)": 1, "關閉 (AOF)": 2}, "[16] 蜂鳴器模式"),
+    "batt_cap_limit": ("enum", 17, {"關閉 (OFF)": 1, "開啟 (ON)": 2}, "[17] 智慧電池保護"),
+    "load_limit_func": ("enum", 18, {"關閉 (OFF)": 1, "開啟 (ON)": 2}, "[18] 變壓器過溫保護"),
+    "load_offline_alarm": ("enum", 19, {"關閉 (OFF)": 1, "開啟 (ON)": 2}, "[19] 負載告警限制"),
+    "comm_baudrate": ("enum", 20, {"2400": 0, "4800": 1, "9600": 2}, "[20] 通訊口波特率"),
+    "inv_output_mode": ("enum", 21, {"0": 0, "1": 1}, "[21] 輸出顯示模式"),
+    "startup_batt_volt": ("volt10", 22, (10.5, 12.2), "[22] 開機電池電壓 (V)"),
+    "low_batt_restart_volt": ("volt10", 23, (12.0, 14.0), "[23] 低電開機恢復 (V)"),
+    "battery_type": ("enum", 24, {
+        "密封鉛酸 (SEL)": 1, "膠體 (GEL)": 2, "富液 (FLD)": 3,
+        "自訂 (USER)": 4, "三元鋰 (TER)": 5, "磷酸鐵鋰 (LIF)": 6, "磷酸鐵鋰2 (LFP)": 7
+    }, "[24] 電池類型"),
+    "bms_comm_switch": ("enum", 25, {"關閉 (OFF)": 1, "開啟 (ON)": 2}, "[25] BMS 通訊開關"),
+    "low_batt_cutoff_soc": ("int", 26, (5, 50), "[26] 低電鎖機 SOC (%)"),
+    "back_to_grid_soc": ("int", 27, (5, 50), "[27] 返回市電 SOC (%)"),
+    "back_to_inv_soc": ("int", 28, (50, 100), "[28] 返回逆變 SOC (%)"),
+    "low_batt_restart_soc": ("int", 29, (30, 100), "[29] 開機恢復 SOC (%)"),
+    "low_batt_alarm_volt": ("volt10", 30, (10.0, 15.5), "[30] 低電報警電壓 (V)"),
+    "bms_protocol": ("enum", 31, {"0": 0, "1": 1, "2": 2, "3": 3}, "[31] 鋰電池 BMS 協議"),
+    "eco_mode": ("enum", 32, {"關閉 (OFF)": 0, "開啟 (ON)": 1}, "[ECO] 節能模式"),
+}
+
+def encode_csipam_param(key: str, val_str: str):
+    spec = CSIPAM_PARAM_SPECS.get(key)
+    if not spec:
+        return None, None
+    kind, pid, rule, label = spec
+    if kind == "enum":
+        num = rule.get(val_str)
+        if num is None:
+            for k_opt, v_num in rule.items():
+                if val_str == str(v_num) or (k_opt.split("(")[-1].rstrip(")") in val_str):
+                    num = v_num
+                    break
+        if num is None:
+            return None, f"{label} 選項無效：{val_str}"
+        return build_csipam_cmd(pid, num), f"{label} -> {val_str}"
+    if kind == "int":
+        try:
+            num = int(round(float(val_str)))
+        except ValueError:
+            return None, f"{label} 數值無效：{val_str}"
+        lo, hi = rule
+        if not (lo <= num <= hi):
+            return None, f"{label} 超出安全範圍 ({lo}~{hi})：{num}"
+        return build_csipam_cmd(pid, num), f"{label} -> {num}"
+    if kind == "volt2x":
+        try:
+            num = int(round(float(val_str)))
+        except ValueError:
+            return None, f"{label} 數值無效：{val_str}"
+        lo, hi = rule
+        if not (lo <= num <= hi):
+            return None, f"{label} 超出安全範圍 ({lo}~{hi}V)：{num}V"
+        return build_csipam_cmd(pid, num * 2), f"{label} -> {num}V"
+    if kind == "volt10":
+        try:
+            fv = float(val_str)
+        except ValueError:
+            return None, f"{label} 電壓無效：{val_str}"
+        lo, hi = rule
+        if not (lo <= fv <= hi):
+            return None, f"{label} 超出安全範圍 ({lo:.1f}~{hi:.1f}V)：{fv:.1f}V"
+        num = int(round(fv * 10.0))
+        return build_csipam_cmd(pid, num), f"{label} -> {fv:.1f}V"
+    return None, None
+
+def sync_inverter_params_from_raw(raw_input):
+    try:
+        if isinstance(raw_input, (bytes, bytearray)):
+            raw = bytes(raw_input)
+        elif isinstance(raw_input, str):
+            raw = base64.b64decode(raw_input)
+        else:
+            return {}
+    except Exception:
+        return {}
+
+    if len(raw) < 61:
+        return {}
+
+    updates = {}
+    def _map(field, val):
+        m = VPHBQ_PARAM_MAPS.get(field, {})
+        return m.get(str(val)) or m.get(val)
+
+    for idx, field in ((50, "input_voltage_range"), (51, "input_freq_range"), (52, "work_mode"), (53, "machine_charge_mode")):
+        mapped = _map(field, raw[idx])
+        if mapped:
+            updates[field] = mapped
+
+    if 0 <= raw[54] <= 100:
+        updates["grid_charge_current_pct"] = str(raw[54])
+    if 0 <= raw[55] <= 100:
+        updates["solar_charge_current_pct"] = str(raw[55])
+    if 120 <= raw[56] <= 165:
+        updates["bulk_charge_volt"] = f"{raw[56] / 10.0:.1f}"
+    if 120 <= raw[57] <= 165:
+        updates["float_charge_volt"] = f"{raw[57] / 10.0:.1f}"
+    if 90 <= raw[58] <= 130:
+        updates["cutoff_volt"] = f"{raw[58] / 10.0:.1f}"
+    if 100 <= raw[59] <= 145:
+        updates["back_to_grid_volt"] = f"{raw[59] / 10.0:.1f}"
+    if 115 <= raw[60] <= 155:
+        updates["back_to_inv_volt"] = f"{raw[60] / 10.0:.1f}"
+
+    # 同步 [11]~[31] 與 [ECO] (raw[61..84])
+    if len(raw) >= 85:
+        if 200 <= raw[61] <= 240:
+            updates["output_volt_220"] = str(raw[61])
+            updates["output_volt_110"] = str(int(round(raw[61] / 2.0)))
+        for idx, field in (
+            (62, "grid_sensitivity"),
+            (63, "output_freq"),
+            (64, "fault_restart"),
+            (65, "backlight_mode"),
+            (66, "buzzer_mode"),
+            (67, "batt_cap_limit"),
+            (68, "load_limit_func"),
+            (69, "load_offline_alarm"),
+            (70, "comm_baudrate"),
+            (72, "inv_output_mode"),
+            (75, "battery_type"),
+            (77, "bms_comm_switch"),
+            (83, "bms_protocol"),
+            (84, "eco_mode"),
+        ):
+            mapped = _map(field, raw[idx])
+            if mapped:
+                updates[field] = mapped
+        if 105 <= raw[73] <= 122:
+            updates["startup_batt_volt"] = f"{raw[73] / 10.0:.1f}"
+        if 120 <= raw[74] <= 140:
+            updates["low_batt_restart_volt"] = f"{raw[74] / 10.0:.1f}"
+        if 5 <= raw[78] <= 50:
+            updates["low_batt_cutoff_soc"] = str(raw[78])
+        if 5 <= raw[79] <= 50:
+            updates["back_to_grid_soc"] = str(raw[79])
+        if 50 <= raw[80] <= 100:
+            updates["back_to_inv_soc"] = str(raw[80])
+        if 30 <= raw[81] <= 100:
+            updates["low_batt_restart_soc"] = str(raw[81])
+        if 100 <= raw[82] <= 155:
+            updates["low_batt_alarm_volt"] = f"{raw[82] / 10.0:.1f}"
+
+    if updates:
+        try:
+            conn = get_db()
+            conn.execute("CREATE TABLE IF NOT EXISTS inverter_params (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            for k, v in updates.items():
+                conn.execute("INSERT OR REPLACE INTO inverter_params (key, value) VALUES (?, ?)", (k, v))
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass
+    return updates
+
+@app.route("/api/inverter_params/sync", methods=["POST"])
+@login_required
+def api_sync_inverter_params():
+    with state_lock:
+        prev_ts = latest_data.get("timestamp", 0)
+    request_immediate_poll()
+    fresh = False
+    deadline = time.time() + 4.0
+    while time.time() < deadline:
+        time.sleep(0.25)
+        with state_lock:
+            if latest_data.get("timestamp", 0) > prev_ts:
+                fresh = True
+                break
+    with state_lock:
+        t_str = latest_data.get("time_str", "")
+    return jsonify({
+        "ok": True,
+        "fresh": fresh,
+        "time_str": t_str,
+        "params": get_inverter_params()
+    })
+
+@app.route("/api/inverter_params", methods=["GET", "POST"])
+@login_required
+def api_inverter_params():
+    if request.method == "GET":
+        return jsonify({"ok": True, "params": get_inverter_params()})
+
+    payload = request.get_json(silent=True) or {}
+    updates = payload.get("params") if isinstance(payload.get("params"), dict) else payload
+    action = payload.get("action", "save")
+    user = session.get("username", "admin")
+
+    if action == "reset_default":
+        conn = get_db()
+        conn.execute("CREATE TABLE IF NOT EXISTS inverter_params (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        for k, v in DEFAULT_INVERTER_PARAMS.items():
+            conn.execute("INSERT OR REPLACE INTO inverter_params (key, value) VALUES (?, ?)", (k, v))
+        conn.commit()
+        conn.close()
+        send_rpc_command(CMD_SOLAR_ONLY, source=user, desc="恢復逆變器控制參數預設值")
+        return jsonify({"ok": True, "message": "已恢復預設參數並下發指令", "params": dict(DEFAULT_INVERTER_PARAMS)})
+
+    cur_params = get_inverter_params()
+    changed = {}
+    conn = get_db()
+    for k, v in updates.items():
+        if k in DEFAULT_INVERTER_PARAMS:
+            val_str = str(v).strip()
+            conn.execute("INSERT OR REPLACE INTO inverter_params (key, value) VALUES (?, ?)", (k, val_str))
+            if cur_params.get(k) != val_str:
+                changed[k] = val_str
+    conn.commit()
+    conn.close()
+
+    # 對所有已支援 CSIPAM 協議的參數 ([00]~[10]) 逐一下發控制指令至逆變器
+    dispatched = []
+    errors = []
+    other_changed = {}
+    for k, val_str in changed.items():
+        if k in CSIPAM_PARAM_SPECS:
+            ci_b64, desc = encode_csipam_param(k, val_str)
+            if ci_b64:
+                if dispatched:
+                    time.sleep(0.6)
+                send_rpc_command(ci_b64, source=user, desc=f"參數設定：{desc}")
+                dispatched.append(desc)
+            elif desc:
+                errors.append(desc)
+        else:
+            other_changed[k] = val_str
+
+    if other_changed:
+        summary = ", ".join(f"{k}={v}" for k, v in list(other_changed.items())[:5])
+        add_log(user, f"更新本機參數紀錄：{summary}")
+
+    if errors:
+        return jsonify({"ok": False, "error": "；".join(errors), "dispatched": dispatched, "params": get_inverter_params()}), 400
+
+    msg = f"已下發指令至逆變器（{'、'.join(dispatched)}），約 5~10 秒同步回報" if dispatched else "參數已儲存"
+    return jsonify({"ok": True, "message": msg, "dispatched": dispatched, "params": get_inverter_params()})
+
+@app.route("/api/change_password", methods=["POST"])
+@login_required
+def api_change_password():
+    payload = request.get_json(silent=True) or {}
+    old_pw = payload.get("old_password", "")
+    new_pw = payload.get("new_password", "")
+    if len(new_pw) < 8:
+        return jsonify({"ok": False, "error": "新密碼長度至少需 8 碼"}), 400
+
+    conn = get_db()
+    user = conn.execute("SELECT * FROM users WHERE id = ?", (session["user_id"],)).fetchone()
+    if not user or not check_password_hash(user["password_hash"], old_pw):
+        conn.close()
+        return jsonify({"ok": False, "error": "原密碼錯誤"}), 400
+
+    conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (generate_password_hash(new_pw), user["id"]))
+    conn.commit()
+    conn.close()
+    new_csrf = secrets.token_hex(32)
+    session["csrf_token"] = new_csrf
+    add_log(user["username"], "已修改登入密碼")
+    return jsonify({"ok": True, "message": "密碼已更新", "csrf_token": new_csrf})
+
+
+# ================= 夜間旁路功率安全修正包裝 =================
+if "_orig_parse_vphbq" not in globals() and "parse_vphbq" in globals():
+    _orig_parse_vphbq = parse_vphbq
+    def parse_vphbq(*args, **kwargs):
+        d = _orig_parse_vphbq(*args, **kwargs)
+        if args:
+            sync_inverter_params_from_raw(args[0])
+        if isinstance(d, dict):
+            if (
+                d.get("load_percent", 0) == 0
+                and d.get("pv_power", 0) <= 5
+                and d.get("grid_voltage", 0) > 80
+                and d.get("output_voltage", 0) > 80
+                and d.get("inv_charge_current", 0) > 0
+            ):
+                BYPASS_CURRENT_OFFSET = 2.2
+                d["est_output_w"] = round((d["inv_charge_current"] + BYPASS_CURRENT_OFFSET) * d["output_voltage"], 1)
+        # 白天 PV 旁路模式（市電旁路 + 太陽能充電）load_percent 為 0 時同步估算負載
+        if isinstance(d, dict):
+            cur_est_w = float(d.get('est_output_w', 0) or 0)
+            load_pct = float(d.get('load_percent', 0) or 0)
+            in_v = float(d.get('grid_voltage', 0) or 0)
+            out_v = float(d.get('output_voltage', 0) or 0)
+            inv_a = float(d.get('inv_charge_current', 0) or 0)
+            if cur_est_w <= 1.0 and load_pct == 0 and in_v > 80 and out_v > 80:
+                d['est_output_w'] = round((inv_a + 2.2) * out_v, 1)
+        # 重新推估無太陽能時的剩餘可用時數（涵蓋夜間旁路功率重算後的值）
+        if isinstance(d, dict):
+            est_w = float(d.get('est_output_w', 0) or 0)
+            usable_kwh = float(d.get('usable_kwh', 0) or 0)
+            if est_w > 1.0 and usable_kwh > 0:
+                d['est_rem_hours'] = round(usable_kwh / (est_w / 1000.0), 1)
+            else:
+                d['est_rem_hours'] = 0.0
+            # 旁路模式下由估算輸出功率反推負載百分比（以額定 6500W 計算）
+            if float(d.get('load_percent', 0) or 0) == 0 and est_w > 1.0:
+                d['load_percent'] = min(100, int(round((est_w / 6500.0) * 100.0)))
+        return d
+
+
+# ================= PWA Service Worker 與唯讀桌面小工具 API =================
+import hmac as _hmac
+
+def _get_widget_token():
+    p = os.path.join(BASE_DIR, ".widget_token")
+    if os.path.exists(p):
+        with open(p, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    return ""
+
+@app.route("/pwa-icon-<int:size>.png")
+def pwa_icon(size):
+    fname = "icon-512.png" if size >= 512 else "icon-192.png"
+    fpath = os.path.join(BASE_DIR, "static", fname)
+    with open(fpath, "rb") as f:
+        return app.response_class(f.read(), mimetype="image/png")
+
+@app.route("/sw.js")
+def pwa_sw():
+    js = (
+        "self.addEventListener('install', e => self.skipWaiting());\n"
+        "self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));\n"
+        "self.addEventListener('fetch', e => e.respondWith(fetch(e.request)));\n"
+    )
+    resp = app.response_class(js, mimetype="application/javascript")
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+@app.route("/api/widget")
+def api_widget():
+    expected = _get_widget_token()
+    provided = (request.args.get("token") or request.headers.get("X-Widget-Token") or "").strip()
+    if not expected or not _hmac.compare_digest(provided, expected):
+        ip = _get_client_ip()
+        if _record_rate_hit(f"widget:{ip}", limit=15, window=300):
+            return jsonify({"ok": False, "error": "Too many failed attempts"}), 429
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+
+    with state_lock:
+        d = dict(latest_data)
+
+    # 彈性讀取太陽能功率（相容不同欄位命名或以電壓×電流換算）
+    pv_w = 0.0
+    for k in ("pv_power", "solar_power", "pv_w", "solar_w", "est_pv_w", "pv_input_power"):
+        if d.get(k) not in (None, ""):
+            try:
+                pv_w = float(d[k])
+                break
+            except (TypeError, ValueError):
+                pass
+    if pv_w == 0.0 and d.get("pv_voltage") and d.get("pv_current"):
+        try:
+            pv_w = float(d["pv_voltage"]) * float(d["pv_current"])
+        except (TypeError, ValueError):
+            pass
+
+    load_w = float(d.get("est_output_w") or d.get("output_power") or 0.0)
+    soc = float(d.get("battery_soc") or 0.0)
+    batt_v = float(d.get("battery_voltage") or 0.0)
+    t_str = str(d.get("time_str") or "")
+    hhmm = t_str[-8:-3] if len(t_str) >= 8 else t_str
+
+    payload = {
+        "ok": True,
+        "pv_w": round(pv_w, 0),
+        "load_w": round(load_w, 0),
+        "soc": round(soc, 0),
+        "batt_v": round(batt_v, 1),
+        "time": t_str
+    }
+
+    if request.args.get("format") == "text":
+        txt = (
+            f"☀️ 太陽能: {payload['pv_w']:.0f} W\n"
+            f"🏠 家電負載: {payload['load_w']:.0f} W\n"
+            f"🔋 電池: {payload['soc']:.0f}% ({payload['batt_v']:.1f}V)  {hhmm}"
+        )
+        return app.response_class(txt, mimetype="text/plain; charset=utf-8")
+    return jsonify(payload)
+
+
+if __name__ == "__main__":
+    init_db()
+    start_mqtt()
+    threading.Thread(target=scheduler_loop, daemon=True).start()
+    app.run(host=WEB_HOST, port=WEB_PORT, threaded=True)

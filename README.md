@@ -1,0 +1,254 @@
+# Solar_Station_Hi_Jack — 太陽能逆變器本地攔截監控與智慧控制系統
+
+本專案用於攔截 **四色光伏 RWB1 Wi-Fi 採集器（DTU）** 上傳至原廠雲端的 MQTT 封包，改由本機 **Mosquitto + Flask + SQLite** 完全離線接收、解析與控制 **GPLX6.3K（及相容 VPHBQ / CSIPAM 協議之混合逆變器）**，並提供手機與桌機皆可順暢操作的網頁控制台。
+
+---
+
+## ✨ 主要功能
+
+- **完全本地離線運作**：攔截 RWB1 採集器 MQTT 流量至自架 Broker，不依賴原廠雲端伺服器與 App。
+- **即時能源流向與儀表板**：SVG 動態呈現太陽能板、市電、逆變器、電池與家電負載即時功率、電壓、電流與充放電狀態，支援桌機與手機響應式版面。
+- **庫倫積分電池容量（SOC）估算**：結合充放電電流積分與靜置開路電壓（OCV）自動校準，避免充電時電壓虛高導致 SOC 瞬間跳 100%。
+- **全 34 項逆變器參數遠端讀寫（`[00]`–`[31]`、`[ECO]`）**：自動從 `VPHBQ` 封包同步機器目前參數，並可透過 `CSIPAM` 指令由網頁遠端修改。
+- **智慧供電自動切換（`[02] UTI ↔ SOL`）**：當太陽能發電不足、電池低電量或重載時，自動切換市電旁路保護電池，避免電量過耗。
+- **削峰填谷與電費 ROI 分析**：支援時間電價離峰充電排程、尖峰放電削峰填谷，並自動統計每次充電／放電時間、度數、電費與含電池折舊淨效益。
+- **異常告警與手機推播**：支援高溫、低電壓、離線與逆變器故障碼翻譯，可串接 `ntfy`（僅限 HTTPS）即時推播至手機。
+- **PWA 與唯讀桌面小工具 API**：提供 `/api/widget`（JSON / 純文字格式），方便搭配手機小工具或自動化腳本查詢即時狀態。
+- **完整網站安全防護**：`HttpOnly`/`Secure`/`SameSite=Lax` Cookie、CSRF Token 與同源驗證、登入／忘記密碼／Widget 暴力破解速率限制、SSRF URL 白名單檢查、DOM XSS 跳脫與完整安全 HTTP 標頭（CSP / HSTS）。
+
+---
+
+## 🏗️ 系統架構
+
+```text
+[GPLX6.3K 逆變器] ──(RS232/TTL)──▶ [RWB1 採集器]
+                                         │ MQTT (Port 1883，經本地 DNS 導向)
+                                         ▼
+                               [Mosquitto MQTT Broker]
+                                         │ 127.0.0.1:1883
+                                         ▼
+                     [Flask Web / 控制引擎 (127.0.0.1:8080)]
+                        ├── SQLite 資料庫 (solar_data.db)
+                        └── Apache / Nginx HTTPS 反向代理 ──▶ 瀏覽器 / 手機 PWA
+```
+
+---
+
+## 📋 環境需求
+
+- **作業系統**：任何支援 Python 3.8+ 的 Linux 發行版（Debian / Ubuntu / Raspberry Pi OS / Fedora / Rocky / AlmaLinux / Arch 等），亦可於 macOS 或 Windows 執行。
+- **Python**：3.8 以上（含 `venv` 與 `sqlite3` 內建模組）。
+- **MQTT Broker**：Eclipse Mosquitto。
+- **本地 DNS 攔截**：區網路由器或本地 DNS 伺服器（OpenWrt / AdGuard Home / Pi-hole / dnsmasq 等），將 RWB1 原廠 MQTT 網域指向本機區網 IP。
+- **HTTPS 反向代理（正式環境強烈建議）**：Nginx、Apache2 或 Caddy（搭配 Let's Encrypt 憑證）。
+
+---
+
+## 🚀 安裝步驟
+
+### 1. 安裝系統相依套件
+
+依您使用的作業系統擇一執行：
+
+- **Debian / Ubuntu / Raspberry Pi OS**：
+  ```bash
+  sudo apt update && sudo apt install -y git python3 python3-venv mosquitto mosquitto-clients
+  ```
+- **Fedora / Rocky Linux / AlmaLinux / RHEL**：
+  ```bash
+  sudo dnf install -y git python3 mosquitto
+  ```
+- **Arch Linux / Manjaro**：
+  ```bash
+  sudo pacman -S --needed git python mosquitto
+  ```
+- **macOS（Homebrew）**：
+  ```bash
+  brew install python mosquitto
+  ```
+- **Windows**：請至官網安裝 [Python 3](https://www.python.org/downloads/) 與 [Eclipse Mosquitto](https://mosquitto.org/download/)。
+
+### 2. 下載專案並建立 Python 虛擬環境
+
+安裝目錄可自訂（以下以 `/opt/solar_web` 為例；也可放在家目錄如 `~/solar_web`）：
+
+- **Linux / macOS**：
+  ```bash
+  git clone <你的倉庫網址> /opt/solar_web
+  cd /opt/solar_web
+  python3 -m venv venv
+  ./venv/bin/pip install -r requirements.txt
+  ```
+- **Windows（PowerShell）**：
+  ```powershell
+  git clone <你的倉庫網址> C:\solar_web
+  cd C:\solar_web
+  python -m venv venv
+  .\venv\Scripts\pip install -r requirements.txt
+  ```
+
+### 3. 建立設定檔 `config.json`
+
+複製範本並填入您的實際設定（`config.json` 已加入 `.gitignore`，不會被推送至 Git）：
+
+```bash
+cp config.example.json config.json
+chmod 600 config.json   # Linux / macOS 建議限制權限
+```
+
+#### `config.json` 欄位說明
+
+| 欄位 | 預設值 | 說明 |
+| :--- | :--- | :--- |
+| `base_dir` | `""`（自動偵測） | 資料目錄（存放 `solar_data.db`、`.secret_key`、`.widget_token`）；**建議留空**，程式會自動偵測 `app.py` 所在目錄 |
+| `site_domain` | `"solar.example.com"` | 對外服務網域（備忘與文件用途） |
+| `dtu_id` | `"YOUR_20_DIGIT_RWB1_DTU_ID"` | **必填**：您的 RWB1 採集器 20 碼設備編號（可從步驟 5 的 Mosquitto Topic 取得） |
+| `mqtt_host` | `"127.0.0.1"` | Mosquitto Broker 主機位址 |
+| `mqtt_port` | `1883` | Mosquitto Broker 埠號 |
+| `web_host` | `"127.0.0.1"` | Flask 監聽位址（建議維持 `127.0.0.1`，由反向代理對外提供 HTTPS；若僅區網直連可改為區網 IP） |
+| `web_port` | `8080` | Flask 監聽埠號 |
+| `session_cookie_secure` | `true` | 是否強制 Cookie 僅限 HTTPS 傳輸（**若僅在區網純 HTTP 測試且未架設 HTTPS，請改為 `false`，否則登入後無法保持 Session**） |
+
+> 💡 所有欄位亦可透過環境變數覆寫：`SOLAR_CONFIG`、`SOLAR_BASE_DIR`、`SOLAR_SITE_DOMAIN`、`SOLAR_DTU_ID`、`SOLAR_MQTT_HOST`、`SOLAR_MQTT_PORT`、`SOLAR_WEB_HOST`、`SOLAR_WEB_PORT`。
+
+### 4. （選用）產生桌面小工具唯讀 Token
+
+若需要使用 `/api/widget` 查詢即時數據，請在專案目錄內產生隨機 Token：
+
+```bash
+python3 -c "import secrets; print(secrets.token_hex(16))" > .widget_token
+chmod 600 .widget_token
+```
+
+### 5. 設定 Mosquitto 與區網 DNS 攔截
+
+> ⚠️ **Mosquitto 2.x 重要提醒**（Debian 12 / Ubuntu 22.04+ / Raspberry Pi OS Bookworm 等較新系統）：預設只監聽 `127.0.0.1` 且禁止匿名連線，必須新增以下設定才能讓區網內的 RWB1 採集器連線，同時避免暴露到公網。
+
+建立 `/etc/mosquitto/conf.d/solar.conf`（請將 `<本機區網IPv4>` 換成主機實際區網 IP，例如 `192.168.1.10`）：
+
+```conf
+# 僅監聽本機與區網 IPv4，避免暴露至公網或公網 IPv6
+listener 1883 127.0.0.1
+listener 1883 <本機區網IPv4>
+allow_anonymous true
+```
+
+重新啟動 Mosquitto 並啟用開機自啟：
+
+```bash
+sudo systemctl enable --now mosquitto
+sudo systemctl restart mosquitto
+```
+
+接著在區網路由器（如 OpenWrt / AdGuard Home / Pi-hole / dnsmasq）中，將四色光伏 RWB1 原廠 MQTT 網域解析至 `<本機區網IPv4>`，然後執行：
+
+```bash
+mosquitto_sub -h 127.0.0.1 -t '#' -v
+```
+
+觀察收到的 Topic 即可取得您的 20 碼 `dtu_id`，將其填入 `config.json`。
+
+### 6. 設定背景常駐服務（Linux systemd）
+
+先確認執行此服務的 Linux 使用者名稱（可用 `whoami` 查詢，例如 `pi`、`ubuntu`、或自建專用帳號 `solar`），並確保該帳號擁有專案目錄權限：
+
+```bash
+sudo chown -R <你的Linux使用者名稱>:<你的Linux使用者名稱> /opt/solar_web
+```
+
+建立 `/etc/systemd/system/solar-web.service`（請依實際情況修改 `User` 與專案路徑）：
+
+```ini
+[Unit]
+Description=Solar Inverter Local Web Monitor & TOU Controller
+After=network.target mosquitto.service
+
+[Service]
+User=<你的Linux使用者名稱>
+WorkingDirectory=/opt/solar_web
+ExecStart=/opt/solar_web/venv/bin/python /opt/solar_web/app.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+啟用並啟動服務：
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now solar-web
+sudo systemctl status solar-web
+```
+
+> 若在 Windows / macOS 或手動測試，直接於專案目錄執行 `./venv/bin/python app.py`（Windows 為 `.\venv\Scripts\python app.py`）即可啟動。
+
+### 7. 設定 HTTPS 反向代理（擇一）
+
+#### 選項 A：Nginx 範例
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name solar.example.com;
+
+    # 請搭配 Certbot / Let's Encrypt 設定 ssl_certificate 與 ssl_certificate_key
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+#### 選項 B：Apache2 範例
+
+```apache
+<VirtualHost *:443>
+    ServerName solar.example.com
+
+    ProxyPreserveHost On
+    ProxyPass / http://127.0.0.1:8080/
+    ProxyPassReverse / http://127.0.0.1:8080/
+    RequestHeader set X-Forwarded-Proto "https"
+
+    # 請搭配 Certbot / Let's Encrypt 設定 SSLCertificateFile 與 SSLCertificateKeyFile
+</VirtualHost>
+```
+
+---
+
+## 📖 使用說明
+
+### 首次登入
+1. 開啟瀏覽器前往 `https://你的網域/`（或純 HTTP 測試時為 `http://<主機IP>:8080/`，需先於 `config.json` 將 `session_cookie_secure` 設為 `false`）。
+2. 首次啟動會自動建立預設管理者帳號：
+   - **帳號**：`admin`
+   - **密碼**：`admin1234`
+3. **請務必立即於「帳號與系統設定」分頁修改密碼**（至少 8 碼），並設定管理者 Email（供忘記密碼使用）。
+
+### 各分頁功能簡介
+- **⚡ 即時監控**：檢視能源流向圖、各項即時數據、一鍵市電充電、手動立即輪詢與最新系統事件紀錄。
+- **📈 歷史曲線**：查詢日／週／月歷史發電、電池電壓、SOC、負載與溫度趨勢，可自訂顯示項目與線條粗細。
+- **⚡ 削峰填谷**：設定時間電價離峰充電時段、尖峰放電條件、智慧供電（`UTI ↔ SOL`）自動切換門檻，並檢視近 30 天電費與電池折舊 ROI 報表。
+- **🔧 逆變器參數**：同步檢視並遠端修改逆變器 `[00]`–`[31]` 與 `[ECO]` 設定參數。
+- **⚙️ 帳號與系統設定**：修改密碼、設定 SMTP 寄信、告警門檻與 `ntfy` 手機即時推播網址（僅限 `https://` 公開網址）。
+
+### 桌面小工具 API（`/api/widget`）
+- **JSON 格式**：`GET https://你的網域/api/widget?token=<你的WidgetToken>`（或透過 Header `X-Widget-Token` 傳遞）
+- **純文字摘要**：`GET https://你的網域/api/widget?token=<你的WidgetToken>&format=text`
+
+---
+
+## 🔒 資安建議
+
+1. **檔案權限（Linux / macOS）**：請在專案目錄內確保敏感檔案僅擁有者可讀寫：
+   ```bash
+   chmod 600 config.json app.py solar_data.db .secret_key .widget_token
+   ```
+2. **限制 Mosquitto Port 1883 存取範圍**：切勿將 MQTT `1883` 埠暴露至公網（含公網 IPv6），請依步驟 5 僅監聽 `127.0.0.1` 與區網 IPv4，並於防火牆封鎖外部連入 1883 埠。
+3. **維持 `web_host` 為 `127.0.0.1`**：正式環境請統一透過具備 TLS 憑證的 Nginx / Apache / Caddy 反向代理對外服務，切勿直接將 Flask 開發伺服器暴露於公網。
