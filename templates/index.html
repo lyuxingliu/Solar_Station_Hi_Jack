@@ -50,11 +50,17 @@
   .alert-item.warning { color: var(--warn); }
 
   /* 分頁導覽 */
-  .tabs { display: flex; gap: 6px; overflow-x: auto; -webkit-overflow-scrolling: touch; padding-bottom: 8px; margin-bottom: 14px; border-bottom: 1px solid var(--border); }
+  .tabs {
+    display: flex; gap: 6px; overflow-x: auto; -webkit-overflow-scrolling: touch;
+    scrollbar-width: none; -ms-overflow-style: none;
+    padding-bottom: 8px; margin-bottom: 14px; border-bottom: 1px solid var(--border);
+  }
+  .tabs::-webkit-scrollbar { display: none; }
   .tab-btn { border: none; background: transparent; padding: 8px 13px; border-radius: 8px; color: var(--muted); font-weight: 600; white-space: nowrap; flex-shrink: 0; }
   .tab-btn.active { background: var(--primary); color: #fff; }
   .tab-pane { display: none; }
-  .tab-pane.active { display: block; }
+  .tab-pane.active { display: block; animation: tabFadeIn 0.16s ease-out; }
+  @keyframes tabFadeIn { from { opacity: 0.45; } to { opacity: 1; } }
 
   /* 儀表板卡片 */
   .quick-bar {
@@ -106,8 +112,26 @@
     .panel, .quick-bar, .flow-panel { padding: 12px; }
     .metric-card { padding: 11px; }
     .metric-val { font-size: 1.32rem; }
-    .topbar { padding: 8px 10px; }
-    .brand { font-size: 0.98rem; }
+    .topbar { padding: 8px 10px; flex-direction: column; align-items: stretch; gap: 6px; }
+    .brand { font-size: 0.96rem; width: 100%; justify-content: flex-start; gap: 5px 6px; }
+    .brand .badge { font-size: 0.72rem; padding: 2px 7px; }
+    .actions {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px; width: 100%; align-items: center;
+    }
+    .actions #lastTime { grid-column: 1 / -1; font-size: 0.76rem; }
+    .actions button, .actions .btn {
+      width: 100%; text-align: center; padding: 6px 4px; font-size: 0.8rem;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .quick-bar { gap: 10px; }
+    .quick-actions {
+      display: grid !important; grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr);
+      gap: 8px; width: 100%;
+    }
+    .quick-actions select, .quick-actions button { width: 100%; text-align: center; padding: 8px 10px; font-size: 0.86rem; }
+    .quick-actions .btn-ok { grid-column: 1 / -1; }
+    .tab-btn { padding: 7px 11px; font-size: 0.86rem; }
     button, .btn { padding: 6px 10px; font-size: 0.84rem; }
     .chart-box { height: 280px; }
     #toast { left: 12px; right: 12px; bottom: 14px; max-width: none; text-align: center; }
@@ -265,11 +289,11 @@ body.light-mode #peakShavePanel input[type="time"],
   <div id="alertBanner"></div>
 
   <div class="tabs">
-    <button class="tab-btn active" onclick="switchTab('dash', this)">📊 系統儀表板</button>
-    <button class="tab-btn" onclick="switchTab('hist', this)">📈 30 天歷史曲線</button>
-    <button class="tab-btn" onclick="switchTab('tou', this)">⚡ 削峰填谷</button>
-    <button class="tab-btn" onclick="switchTab('params', this)">🎛️ 逆變器參數設定</button>
-    <button class="tab-btn" onclick="switchTab('sys', this)">⚙️ 帳號與系統設定</button>
+    <button class="tab-btn active" data-tab="dash" onclick="switchTab('dash', this)">📊 系統儀表板</button>
+    <button class="tab-btn" data-tab="hist" onclick="switchTab('hist', this)">📈 30 天歷史曲線</button>
+    <button class="tab-btn" data-tab="tou" onclick="switchTab('tou', this)">⚡ 削峰填谷</button>
+    <button class="tab-btn" data-tab="params" onclick="switchTab('params', this)">🎛️ 逆變器參數設定</button>
+    <button class="tab-btn" data-tab="sys" onclick="switchTab('sys', this)">⚙️ 帳號與系統設定</button>
   </div>
 
   <!-- 分頁 1：儀表板 -->
@@ -361,7 +385,7 @@ body.light-mode #peakShavePanel input[type="time"],
         <div style="font-weight:700;font-size:0.95rem;">智慧供電狀態：<span id="dashSmartStatus">讀取中...</span></div>
         <div style="font-size:0.82rem;color:var(--muted);margin-top:3px;">時間排程：<span id="schedReason">讀取中...</span> ｜ 削峰放電：<span id="dashPeakStatus">--</span> ｜ 最後回覆：<span id="lastRpc">--</span></div>
       </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+      <div class="quick-actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
         <select id="oneClickHours" style="padding:7px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);">
           <option value="1">1 小時</option>
           <option value="2" selected>2 小時</option>
@@ -762,14 +786,67 @@ function toast(msg) {
   clearTimeout(window._t); window._t = setTimeout(() => el.style.display = "none", 3000);
 }
 
+const TAB_ORDER = ["dash", "hist", "tou", "params", "sys"];
+let currentTabId = "dash";
+
 function switchTab(id, btn) {
+  currentTabId = id;
   document.querySelectorAll(".tab-pane").forEach(p => p.classList.remove("active"));
   document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
-  document.getElementById("tab-" + id).classList.add("active");
-  btn.classList.add("active");
+  const pane = document.getElementById("tab-" + id);
+  if (pane) pane.classList.add("active");
+  const targetBtn = btn || document.querySelector(`.tab-btn[data-tab="${id}"]`);
+  if (targetBtn) {
+    targetBtn.classList.add("active");
+    targetBtn.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+  }
   if (id === "hist") loadHistory(currentRange);
   if (id === "tou") loadTouStats();
 }
+
+// 手機模式左右滑動切換分頁
+(function initMobileTabSwipe() {
+  let startX = 0, startY = 0, startTime = 0, ignoreSwipe = false;
+  const container = document.querySelector(".container");
+  if (!container) return;
+
+  function isHorizontallyScrollable(el) {
+    while (el && el !== container && el !== document.body) {
+      if (el.matches && el.matches("input, select, textarea, canvas, .tabs, [data-no-swipe]")) {
+        return true;
+      }
+      const style = window.getComputedStyle(el);
+      const ovX = style.overflowX;
+      if ((ovX === "auto" || ovX === "scroll") && el.scrollWidth > el.clientWidth + 6) {
+        return true;
+      }
+      el = el.parentElement;
+    }
+    return false;
+  }
+
+  container.addEventListener("touchstart", (e) => {
+    if (e.touches.length !== 1) { ignoreSwipe = true; return; }
+    ignoreSwipe = isHorizontallyScrollable(e.target);
+    startX = e.touches[0].clientX;
+    startY = e.touches[0].clientY;
+    startTime = Date.now();
+  }, { passive: true });
+
+  container.addEventListener("touchend", (e) => {
+    if (ignoreSwipe || !e.changedTouches || e.changedTouches.length !== 1) return;
+    const dx = e.changedTouches[0].clientX - startX;
+    const dy = e.changedTouches[0].clientY - startY;
+    const dt = Date.now() - startTime;
+    if (dt > 600 || Math.abs(dx) < 65 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
+    const idx = TAB_ORDER.indexOf(currentTabId);
+    if (idx < 0) return;
+    const nextIdx = dx < 0 ? idx + 1 : idx - 1;
+    if (nextIdx >= 0 && nextIdx < TAB_ORDER.length) {
+      switchTab(TAB_ORDER[nextIdx]);
+    }
+  }, { passive: true });
+})();
 
 // 初始化 14 張儀表板卡片與歷史曲線開關
 function initUI() {
