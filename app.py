@@ -4,6 +4,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import secrets
 import smtplib
 import socket
@@ -313,6 +314,8 @@ DEFAULT_SETTINGS = {
     "smart_min_pv_w": "300",
     "smart_max_disch_w": "250",
     "smart_hold_sec": "180",
+    # 介面顯示語系 ("auto" 依作業系統/瀏覽器自動偵測，或指定 zh-TW / zh-CN / en / ja / ko)
+    "ui_language": "auto",
 }
 
 def get_db():
@@ -1387,10 +1390,62 @@ def send_reset_email(to_email, username, new_password, cfg):
             server.sendmail(sender, [to_email], msg.as_string())
 
 # ================= 網頁與 API 路由 =================
+# ================= 多語系 (i18n) 安全載入 =================
+SUPPORTED_LANGS = ("zh-TW", "zh-CN", "en", "ja", "ko")
+ALLOWED_UI_LANGS = ("auto",) + SUPPORTED_LANGS
+_I18N_DIR = os.path.join(_APP_DIR, "i18n")
+_I18N_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
+_I18N_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _read_sanitized_i18n_file(lang_code):
+    """僅從白名單語系檔讀取純字串鍵值對，防止路徑穿越、惡意型別與控制字元注入。"""
+    if lang_code not in SUPPORTED_LANGS:
+        return {}
+    fpath = os.path.join(_I18N_DIR, f"{lang_code}.json")
+    if not os.path.isfile(fpath):
+        return {}
+    try:
+        with open(fpath, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception as e:
+        print(f"i18n load error ({lang_code}): {e}")
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    clean = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, str) and _I18N_KEY_RE.match(k):
+            clean[k] = _I18N_CTRL_RE.sub("", v)[:500]
+    return clean
+
+
+def _load_i18n_pack(lang_code):
+    if lang_code not in SUPPORTED_LANGS:
+        return None
+    base = _read_sanitized_i18n_file("zh-TW")
+    if lang_code != "zh-TW":
+        base.update(_read_sanitized_i18n_file(lang_code))
+    return base
+
+
+@app.route("/api/i18n/<lang>")
+def api_i18n(lang):
+    if lang not in SUPPORTED_LANGS:
+        return jsonify({"ok": False, "error": "Unsupported language"}), 400
+    pack = _load_i18n_pack(lang) or {}
+    resp = jsonify({"ok": True, "lang": lang, "messages": pack})
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
+    ui_lang = get_all_settings().get("ui_language", "auto")
+    if ui_lang not in ALLOWED_UI_LANGS:
+        ui_lang = "auto"
     if request.method == "GET":
-        return render_template("login.html", csrf_token=_get_csrf_token())
+        return render_template("login.html", csrf_token=_get_csrf_token(), ui_language=ui_lang)
     username = request.form.get("username", "").strip()
     password = request.form.get("password", "")
     conn = get_db()
@@ -1403,7 +1458,7 @@ def login():
         session["username"] = user["username"]
         session["csrf_token"] = secrets.token_hex(32)
         return redirect(url_for("index"))
-    return render_template("login.html", error="帳號或密碼錯誤", csrf_token=_get_csrf_token())
+    return render_template("login.html", error="帳號或密碼錯誤", csrf_token=_get_csrf_token(), ui_language=ui_lang)
 
 @app.route("/logout")
 def logout():
@@ -1445,7 +1500,10 @@ def forgot_password():
 @app.route("/")
 @login_required
 def index():
-    return render_template("index.html", username=session.get("username", "admin"), csrf_token=_get_csrf_token())
+    ui_lang = get_all_settings().get("ui_language", "auto")
+    if ui_lang not in ALLOWED_UI_LANGS:
+        ui_lang = "auto"
+    return render_template("index.html", username=session.get("username", "admin"), csrf_token=_get_csrf_token(), ui_language=ui_lang)
 
 
 @app.route("/manifest.json")
@@ -1912,6 +1970,8 @@ def api_settings():
                         raise ValueError()
                 except ValueError:
                     return jsonify({"ok": False, "error": "SMTP Port 必須為 1~65535 的整數"}), 400
+            if k == "ui_language" and val_str not in ALLOWED_UI_LANGS:
+                return jsonify({"ok": False, "error": "不支援的介面語系"}), 400
             updates[k] = val_str
     if updates:
         save_settings(updates)

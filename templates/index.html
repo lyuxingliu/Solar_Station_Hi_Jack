@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="csrf-token" content="{{ csrf_token }}">
+<meta name="ui-lang" content="{{ ui_language or 'auto' }}">
 <title>太陽能監控系統</title>
 <link rel="manifest" href="/manifest.json">
 <meta name="theme-color" content="#0b1120">
@@ -273,15 +274,15 @@ body.light-mode #peakShavePanel input[type="time"],
 
 <div class="topbar">
   <div class="brand">
-    <svg class="solar-brand-icon" viewBox="0 0 24 24" width="24" height="24" style="vertical-align:-4px;margin-right:8px;flex-shrink:0;" aria-hidden="true"><circle cx="12" cy="6.5" r="3" fill="#f59e0b"/><path d="M12 1.5v1.6M6.5 6.5H4.9M19.1 6.5h-1.6M8.1 2.9l1.1 1.1M15.9 2.9l-1.1 1.1" stroke="#f59e0b" stroke-width="1.6" stroke-linecap="round"/><path d="M4.5 13h15l2 8h-19l2-8z" fill="#1e3a8a" stroke="#38bdf8" stroke-width="1.5" stroke-linejoin="round"/><path d="M9.5 13l-1 8M14.5 13l1 8M3.7 17h16.6" stroke="#38bdf8" stroke-width="1.2"/></svg>太陽能監控系統
-    <span id="onlineBadge" class="badge badge-danger">等待連線</span>
+    <svg class="solar-brand-icon" viewBox="0 0 24 24" width="24" height="24" style="vertical-align:-4px;margin-right:8px;flex-shrink:0;" aria-hidden="true"><circle cx="12" cy="6.5" r="3" fill="#f59e0b"/><path d="M12 1.5v1.6M6.5 6.5H4.9M19.1 6.5h-1.6M8.1 2.9l1.1 1.1M15.9 2.9l-1.1 1.1" stroke="#f59e0b" stroke-width="1.6" stroke-linecap="round"/><path d="M4.5 13h15l2 8h-19l2-8z" fill="#1e3a8a" stroke="#38bdf8" stroke-width="1.5" stroke-linejoin="round"/><path d="M9.5 13l-1 8M14.5 13l1 8M3.7 17h16.6" stroke="#38bdf8" stroke-width="1.2"/></svg><span data-i18n="app.brand">太陽能監控系統</span>
+    <span id="onlineBadge" class="badge badge-danger" data-i18n="badge.waiting">等待連線</span>
     <span id="modeBadge" class="badge badge-danger">充電模式:未知</span>
   </div>
   <div class="actions">
     <span id="lastTime" style="font-size:0.8rem;color:var(--muted);">--</span>
-    <button onclick="manualPoll()">🔄 立即刷新</button>
+    <button onclick="manualPoll()" data-i18n="nav.refresh">🔄 立即刷新</button>
     <button id="themeBtn" onclick="toggleTheme()">🌙</button>
-    <a class="btn" href="/logout">登出 ({{ username }})</a>
+    <a class="btn" href="/logout"><span data-i18n="nav.logout">登出</span> ({{ username }})</a>
   </div>
 </div>
 
@@ -289,11 +290,11 @@ body.light-mode #peakShavePanel input[type="time"],
   <div id="alertBanner"></div>
 
   <div class="tabs">
-    <button class="tab-btn active" data-tab="dash" onclick="switchTab('dash', this)">📊 系統儀表板</button>
-    <button class="tab-btn" data-tab="hist" onclick="switchTab('hist', this)">📈 30 天歷史曲線</button>
-    <button class="tab-btn" data-tab="tou" onclick="switchTab('tou', this)">⚡ 削峰填谷</button>
-    <button class="tab-btn" data-tab="params" onclick="switchTab('params', this)">🎛️ 逆變器參數設定</button>
-    <button class="tab-btn" data-tab="sys" onclick="switchTab('sys', this)">⚙️ 帳號與系統設定</button>
+    <button class="tab-btn active" data-tab="dash" onclick="switchTab('dash', this)" data-i18n="tab.dash">📊 系統儀表板</button>
+    <button class="tab-btn" data-tab="hist" onclick="switchTab('hist', this)" data-i18n="tab.hist">📈 30 天歷史曲線</button>
+    <button class="tab-btn" data-tab="tou" onclick="switchTab('tou', this)" data-i18n="tab.tou">⚡ 削峰填谷</button>
+    <button class="tab-btn" data-tab="params" onclick="switchTab('params', this)" data-i18n="tab.params">🎛️ 逆變器參數設定</button>
+    <button class="tab-btn" data-tab="sys" onclick="switchTab('sys', this)" data-i18n="tab.sys">⚙️ 帳號與系統設定</button>
   </div>
 
   <!-- 分頁 1：儀表板 -->
@@ -301,8 +302,8 @@ body.light-mode #peakShavePanel input[type="time"],
 
   <div class="panel flow-panel" id="systemFlowPanel">
     <div class="flow-header">
-      <h3 style="margin:0;">⚡ 目前系統能源流向狀態圖</h3>
-      <span id="flowUpdatedText" style="font-size:0.84rem;color:var(--muted);">即時同步中...</span>
+      <h3 style="margin:0;" data-i18n="flow.title">⚡ 目前系統能源流向狀態圖</h3>
+      <span id="flowUpdatedText" style="font-size:0.84rem;color:var(--muted);" data-i18n="flow.syncing">即時同步中...</span>
     </div>
     <div class="flow-wrap">
       <svg class="flow-svg" viewBox="0 0 860 360" xmlns="http://www.w3.org/2000/svg">
@@ -328,7 +329,7 @@ body.light-mode #peakShavePanel input[type="time"],
           <line x1="14" y1="37" x2="56" y2="37" stroke="#38bdf8" stroke-width="1.5" />
           <line x1="28" y1="20" x2="28" y2="54" stroke="#38bdf8" stroke-width="1.5" />
           <line x1="42" y1="20" x2="42" y2="54" stroke="#38bdf8" stroke-width="1.5" />
-          <text x="68" y="34" class="flow-title">太陽能板</text>
+          <text x="68" y="34" class="flow-title" data-i18n="flow.pv">太陽能板</text>
           <text id="flowPvStatus" x="68" y="54" class="flow-sub" style="fill:#10b981;">待命</text>
           <text id="flowPvVolt" x="16" y="88" class="flow-val">-- V</text>
           <text id="flowPvPower" x="16" y="108" class="flow-sub">功率：-- W</text>
@@ -338,7 +339,7 @@ body.light-mode #peakShavePanel input[type="time"],
         <g transform="translate(625, 25)">
           <rect class="flow-card" width="225" height="120" />
           <path d="M 34 18 L 20 54 M 34 18 L 48 54 M 25 34 L 43 34 M 22 45 L 46 45" stroke="#f59e0b" stroke-width="2" fill="none" stroke-linecap="round" />
-          <text x="62" y="34" class="flow-title">市電輸入</text>
+          <text x="62" y="34" class="flow-title" data-i18n="flow.grid">市電輸入</text>
           <text id="flowGridStatus" x="62" y="54" class="flow-sub" style="fill:#f59e0b;font-size:12.5px;">待機</text>
           <text id="flowGridVolt" x="16" y="88" class="flow-val">-- V</text>
           <text id="flowGridFreq" x="16" y="108" class="flow-sub">頻率：-- Hz</text>
@@ -349,7 +350,7 @@ body.light-mode #peakShavePanel input[type="time"],
           <rect class="flow-card-center" width="180" height="130" />
           <rect x="74" y="16" width="32" height="22" rx="4" fill="#3b82f6" fill-opacity="0.2" stroke="#60a5fa" stroke-width="2" />
           <circle cx="90" cy="27" r="3.5" fill="#60a5fa" />
-          <text x="90" y="58" text-anchor="middle" class="flow-title">逆變器</text>
+          <text x="90" y="58" text-anchor="middle" class="flow-title" data-i18n="flow.inv">逆變器</text>
           <text id="flowInvMode" x="90" y="88" text-anchor="middle" class="flow-val" style="font-size:17px;fill:#60a5fa;">PV 模式</text>
           <text id="flowInvTemp" x="90" y="114" text-anchor="middle" class="flow-sub">機溫：-- °C</text>
         </g>
@@ -358,7 +359,7 @@ body.light-mode #peakShavePanel input[type="time"],
         <g transform="translate(10, 215)">
           <rect class="flow-card" width="225" height="120" />
           <path d="M 16 38 L 34 22 L 52 38 M 21 36 L 21 54 L 47 54 L 47 36" stroke="#38bdf8" stroke-width="2" fill="none" stroke-linejoin="round" />
-          <text x="64" y="34" class="flow-title">家庭負載</text>
+          <text x="64" y="34" class="flow-title" data-i18n="flow.load">家庭負載</text>
           <text id="flowLoadVolt" x="64" y="54" class="flow-sub" style="fill:#38bdf8;">輸出：-- V</text>
           <text id="flowLoadPct" x="16" y="88" class="flow-val">-- %</text>
           <text id="flowLoadW" x="16" y="108" class="flow-sub" style="font-size:12px;">估算功率：-- W</text>
@@ -371,7 +372,7 @@ body.light-mode #peakShavePanel input[type="time"],
           <rect x="20" y="18" width="26" height="38" rx="4" fill="none" stroke="#22c55e" stroke-width="2" />
           <rect x="27" y="14" width="12" height="4" rx="1" fill="#22c55e" />
           <rect id="flowBattBar" x="23" y="21" width="20" height="32" rx="2" fill="#22c55e" fill-opacity="0.75" />
-          <text x="58" y="34" class="flow-title">儲能電池</text>
+          <text x="58" y="34" class="flow-title" data-i18n="flow.batt">儲能電池</text>
           <text id="flowBattState" x="58" y="54" class="flow-sub" style="fill:#22c55e;font-size:12px;">待機</text>
           <text id="flowBattSoc" x="16" y="88" class="flow-val">-- %</text>
           <text id="flowBattVolt" x="16" y="108" class="flow-sub">電壓：-- V</text>
@@ -382,18 +383,18 @@ body.light-mode #peakShavePanel input[type="time"],
 
     <div class="quick-bar">
       <div>
-        <div style="font-weight:700;font-size:0.95rem;">智慧供電狀態：<span id="dashSmartStatus">讀取中...</span></div>
-        <div style="font-size:0.82rem;color:var(--muted);margin-top:3px;">時間排程：<span id="schedReason">讀取中...</span> ｜ 削峰放電：<span id="dashPeakStatus">--</span> ｜ 最後回覆：<span id="lastRpc">--</span></div>
+        <div style="font-weight:700;font-size:0.95rem;"><span data-i18n="quick.smart_status">智慧供電狀態：</span><span id="dashSmartStatus" data-i18n="quick.loading">讀取中...</span></div>
+        <div style="font-size:0.82rem;color:var(--muted);margin-top:3px;"><span data-i18n="quick.schedule">時間排程：</span><span id="schedReason">...</span> ｜ <span data-i18n="quick.peak_shave">削峰放電：</span><span id="dashPeakStatus">--</span> ｜ <span data-i18n="quick.last_rpc">最後回覆：</span><span id="lastRpc">--</span></div>
       </div>
       <div class="quick-actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
         <select id="oneClickHours" style="padding:7px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);">
-          <option value="1">1 小時</option>
-          <option value="2" selected>2 小時</option>
-          <option value="4">4 小時</option>
-          <option value="0">持續直到取消</option>
+          <option value="1" data-i18n="quick.h1">1 小時</option>
+          <option value="2" selected data-i18n="quick.h2">2 小時</option>
+          <option value="4" data-i18n="quick.h4">4 小時</option>
+          <option value="0" data-i18n="quick.h0">持續直到取消</option>
         </select>
-        <button class="btn-warn" onclick="oneClickCharge()">⚡ 一鍵充電 (市電)</button>
-        <button class="btn-ok" onclick="cancelOneClick()">☀️ 切回太陽能 / 排程</button>
+        <button class="btn-warn" onclick="oneClickCharge()" data-i18n="quick.one_click">⚡ 一鍵充電 (市電)</button>
+        <button class="btn-ok" onclick="cancelOneClick()" data-i18n="quick.back_solar">☀️ 切回太陽能 / 排程</button>
       </div>
     </div>
 
@@ -404,16 +405,16 @@ body.light-mode #peakShavePanel input[type="time"],
   <div id="tab-hist" class="tab-pane">
     <div class="panel">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
-        <h3 style="margin:0;">30 天歷史曲線（點擊下方指標開關顯示）</h3>
+        <h3 style="margin:0;" data-i18n="hist.title">30 天歷史曲線（點擊下方指標開關顯示）</h3>
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-          <button onclick="shiftDate(-1)" title="前一天">◀</button>
+          <button onclick="shiftDate(-1)" data-i18n-title="hist.prev_day" title="前一天">◀</button>
           <input type="date" id="histDate" onchange="loadHistory('day')" style="padding:6px 8px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);">
-          <button onclick="shiftDate(1)" title="後一天">▶</button>
-          <button onclick="goToday(this)" class="range-btn btn-primary" id="btnDay">單日 (00:00-23:59)</button>
-          <button onclick="loadHistory('7d', this)" class="range-btn">7 天</button>
-          <button onclick="loadHistory('30d', this)" class="range-btn">30 天</button>
+          <button onclick="shiftDate(1)" data-i18n-title="hist.next_day" title="後一天">▶</button>
+          <button onclick="goToday(this)" class="range-btn btn-primary" id="btnDay" data-i18n="hist.day">單日 (00:00-23:59)</button>
+          <button onclick="loadHistory('7d', this)" class="range-btn" data-i18n="hist.d7">7 天</button>
+          <button onclick="loadHistory('30d', this)" class="range-btn" data-i18n="hist.d30">30 天</button>
           <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.82rem;color:var(--muted);margin-left:6px;">
-            線條粗細
+            <span data-i18n="hist.line_width">線條粗細</span>
             <input type="range" id="lineWidthSlider" min="0.4" max="3.0" step="0.1" value="0.8" oninput="updateLineWidth(this.value)" style="width:76px;accent-color:var(--primary);cursor:pointer;">
             <span id="lineWidthVal" style="min-width:34px;font-weight:600;color:var(--text);">0.8px</span>
           </label>
@@ -430,9 +431,9 @@ body.light-mode #peakShavePanel input[type="time"],
   <div class="panel" id="peakShaveOverview" style="margin-top:4px;border-left:4px solid var(--primary);">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
       <div>
-        <h3 style="margin:0;">⚡ 削峰填谷自動化控制總覽</h3>
-        <div style="font-size:0.84rem;color:var(--muted);margin-top:4px;">
-          離峰時段自動切換 <code>UTI</code> 並以市電補滿電池（填谷）；尖峰時段自動切換 <code>SBU</code> 由電池供電（削峰）；無論待機或尖峰，一旦低於 50% DoD 或電壓門檻立即切回 <code>UTI</code> 市電旁路止血並讓太陽能專心回充，保護鉛酸電池壽命。
+        <h3 style="margin:0;" data-i18n="tou.overview_title">⚡ 削峰填谷自動化控制總覽</h3>
+        <div style="font-size:0.84rem;color:var(--muted);margin-top:4px;" data-i18n="tou.overview_desc">
+          離峰時段自動切換 UTI 並以市電補滿電池（填谷）；尖峰時段自動切換 SBU 由電池供電（削峰）；一旦低於保護門檻立即切回 UTI 市電旁路止血並讓太陽能專心回充，保護電池壽命。
         </div>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -445,36 +446,36 @@ body.light-mode #peakShavePanel input[type="time"],
   <div class="panel" id="smartSupplyPanel" style="margin-top:14px;border-left:4px solid var(--ok);">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
       <div>
-        <h3 style="margin:0;">🧠 智慧供電模式（由系統自動切換 [02] UTI ↔ SOL，不浪費電池）</h3>
+        <h3 style="margin:0;" data-i18n="tou.smart_title">🧠 智慧供電模式（由系統自動切換 [02] UTI ↔ SOL，不浪費電池）</h3>
         <div id="smartSupplyLiveStatus" style="font-size:0.86rem;color:var(--ok);margin-top:4px;">目前狀態：讀取中...</div>
       </div>
-      <button type="button" class="btn-ok" onclick="saveSmartSupplySettings()">💾 儲存智慧供電設定</button>
+      <button type="button" class="btn-ok" onclick="saveSmartSupplySettings()" data-i18n="tou.smart_save">💾 儲存智慧供電設定</button>
     </div>
-    <p style="font-size:0.84rem;color:var(--muted);margin-top:0;">
-      太陽能不足、無日照、或負載超出太陽能供電能力時，由系統自動切為 <code>UTI（市電優先）</code> 改走市電供電、讓太陽能專心幫電池充電；等日照充足再自動切回 <code>SOL（太陽能優先）</code> 吃免費太陽能，避免白白抽乾電池。
+    <p style="font-size:0.84rem;color:var(--muted);margin-top:0;" data-i18n="tou.smart_desc">
+      太陽能不足、無日照、或負載超出太陽能供電能力時，由系統自動切為 UTI（市電優先）改走市電供電、讓太陽能專心幫電池充電；等日照充足再自動切回 SOL（太陽能優先）吃免費太陽能，避免白白抽乾電池。
     </p>
     <div class="form-grid">
       <div class="field">
-        <label>智慧供電自動切換開關</label>
+        <label data-i18n="tou.smart_enabled">智慧供電自動切換開關</label>
         <select id="cfg_smart_supply_enabled">
-          <option value="1">開啟（推薦：保護鉛酸電池）</option>
-          <option value="0">關閉（交由逆變器自行運作）</option>
+          <option value="1" data-i18n="tou.smart_on">開啟（推薦：保護鉛酸電池）</option>
+          <option value="0" data-i18n="tou.smart_off">關閉（交由逆變器自行運作）</option>
         </select>
       </div>
       <div class="field">
-        <label>電池最低保護 SOC (%)（低於即強制切 UTI）</label>
+        <label data-i18n="tou.smart_min_soc">電池最低保護 SOC (%)（低於即強制切 UTI）</label>
         <input type="number" id="cfg_smart_min_soc" min="20" max="90" step="5" value="60">
       </div>
       <div class="field">
-        <label>切換太陽能供電最低 PV 功率 (W)</label>
+        <label data-i18n="tou.smart_min_pv">切換太陽能供電最低 PV 功率 (W)</label>
         <input type="number" id="cfg_smart_min_pv_w" min="100" max="2000" step="50" value="300">
       </div>
       <div class="field">
-        <label>允許電池補貼上限 (W)（超過即切 UTI 走市電）</label>
+        <label data-i18n="tou.smart_max_disch">允許電池補貼上限 (W)（超過即切 UTI 走市電）</label>
         <input type="number" id="cfg_smart_max_disch_w" min="50" max="1500" step="50" value="250">
       </div>
       <div class="field">
-        <label>防抖動冷卻時間 (秒)（避免陰晴交界頻繁切換）</label>
+        <label data-i18n="tou.smart_hold_sec">防抖動冷卻時間 (秒)（避免陰晴交界頻繁切換）</label>
         <input type="number" id="cfg_smart_hold_sec" min="60" max="900" step="30" value="180">
       </div>
     </div>
@@ -483,40 +484,40 @@ body.light-mode #peakShavePanel input[type="time"],
   <div class="panel" id="peakShavePanel" style="margin-top:14px;">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
       <div>
-        <h3 style="margin:0;">🔋 削峰放電設定（尖峰時段電池供電 · SBU）</h3>
+        <h3 style="margin:0;" data-i18n="tou.peak_title">🔋 削峰放電設定（尖峰時段電池供電 · SBU）</h3>
         <div id="peakShaveLiveStatus" style="font-size:0.86rem;color:#38bdf8;margin-top:4px;">目前狀態：讀取中...</div>
       </div>
-      <button type="button" class="btn-primary" onclick="savePeakShaveSettings()">💾 儲存削峰設定</button>
+      <button type="button" class="btn-primary" onclick="savePeakShaveSettings()" data-i18n="tou.peak_save">💾 儲存削峰設定</button>
     </div>
     <div class="form-grid">
       <div class="field">
-        <label>削峰放電開關</label>
+        <label data-i18n="tou.peak_enabled">削峰放電開關</label>
         <select id="cfg_peak_shave_enabled">
-          <option value="1">開啟</option>
-          <option value="0">關閉</option>
+          <option value="1" data-i18n="common.on">開啟</option>
+          <option value="0" data-i18n="common.off">關閉</option>
         </select>
       </div>
       <div class="field">
-        <label>削峰訊息推播（ntfy）</label>
+        <label data-i18n="tou.peak_notify">削峰訊息推播（ntfy）</label>
         <select id="cfg_peak_shave_notify">
-          <option value="1">開啟（啟動／結束／保護時推播）</option>
-          <option value="0">關閉（僅寫入系統紀錄）</option>
+          <option value="1" data-i18n="tou.peak_notify_on">開啟（啟動／結束／保護時推播）</option>
+          <option value="0" data-i18n="tou.peak_notify_off">關閉（僅寫入系統紀錄）</option>
         </select>
       </div>
       <div class="field">
-        <label>電池供電開始時間</label>
+        <label data-i18n="tou.peak_start">電池供電開始時間</label>
         <input type="time" id="cfg_peak_shave_start" value="16:00">
       </div>
       <div class="field">
-        <label>電池供電結束時間</label>
+        <label data-i18n="tou.peak_end">電池供電結束時間</label>
         <input type="time" id="cfg_peak_shave_end" value="22:00">
       </div>
       <div class="field">
-        <label>最低推估 SOC 保護 (%)（鉛酸建議 50%）</label>
+        <label data-i18n="tou.peak_min_soc">最低推估 SOC 保護 (%)（鉛酸建議 50%）</label>
         <input type="number" id="cfg_peak_shave_min_soc" min="20" max="90" step="1" value="50">
       </div>
       <div class="field">
-        <label>最低電池電壓保護 (12V 基準，×4 = 48V 系統，建議 12.0V)</label>
+        <label data-i18n="tou.peak_min_v12">最低電池電壓保護 (12V 基準，×4 = 48V 系統，建議 12.0V)</label>
         <input type="number" id="cfg_peak_shave_min_volt_12v" min="10.5" max="13.0" step="0.1" value="12.0" oninput="updatePeakVoltHint()">
         <small id="peakVolt48Hint" style="color:var(--muted);">對應 48V 系統保護門檻：48.0 V（任一門檻達成即停止放電）</small>
       </div>
@@ -524,83 +525,83 @@ body.light-mode #peakShavePanel input[type="time"],
   </div>
 
     <div class="panel">
-      <h3>⚡ 填谷充電設定（台灣兩段式時間電價離峰補電 · 01/03）</h3>
-      <p style="font-size:0.86rem;color:var(--muted);margin-top:0;">
-        離峰充電時段自動切換為「只用市電 (01)」，其餘尖峰時段切換為「只用太陽能 (03)」。支援跨午夜（如 <code>22:30-07:30</code>）與多時段逗號分隔（如 <code>00:00-06:00,11:00-14:00</code>）。
+      <h3 data-i18n="tou.sched_title">⚡ 填谷充電設定（台灣兩段式時間電價離峰補電 · 01/03）</h3>
+      <p style="font-size:0.86rem;color:var(--muted);margin-top:0;" data-i18n="tou.sched_desc">
+        離峰充電時段自動切換為「只用市電 (01)」，其餘尖峰時段切換為「只用太陽能 (03)」。支援跨午夜（如 22:30-07:30）與多時段逗號分隔（如 00:00-06:00,11:00-14:00）。
       </p>
-      <label class="check-row"><input type="checkbox" id="schedule_enabled"> 啟用自動時間電價排程</label>
+      <label class="check-row"><input type="checkbox" id="schedule_enabled"> <span data-i18n="tou.sched_enabled">啟用自動時間電價排程</span></label>
       <div class="form-grid" style="margin-top:12px;">
         <div class="field">
-          <label>夏月平日離峰充電時段（6/1 ～ 9/30）</label>
-          <input type="text" id="summer_windows" placeholder="例如 00:00-09:00 或 22:30-07:30">
+          <label data-i18n="tou.summer_win">夏月平日離峰充電時段（6/1 ～ 9/30）</label>
+          <input type="text" id="summer_windows" placeholder="00:00-09:00">
         </div>
         <div class="field">
-          <label>非夏月平日離峰充電時段（10/1 ～ 5/31）</label>
-          <input type="text" id="nonsummer_windows" placeholder="例如 00:00-06:00,11:00-14:00">
+          <label data-i18n="tou.nonsummer_win">非夏月平日離峰充電時段（10/1 ～ 5/31）</label>
+          <input type="text" id="nonsummer_windows" placeholder="00:00-06:00,11:00-14:00">
         </div>
       </div>
       <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
-        <button type="button" onclick="applyPreset('simple')">套用台電「簡易型二段式」預設</button>
-        <button type="button" onclick="applyPreset('std')">套用台電「標準型二段式」預設</button>
+        <button type="button" onclick="applyPreset('simple')" data-i18n="tou.preset_simple">套用台電「簡易型二段式」預設</button>
+        <button type="button" onclick="applyPreset('std')" data-i18n="tou.preset_std">套用台電「標準型二段式」預設</button>
       </div>
 
       <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;">
-      <h3>🗓️ 假日模式設定</h3>
-      <label class="check-row"><input type="checkbox" id="weekend_is_holiday"> 週六、週日自動套用假日模式</label>
-      <label class="check-row"><input type="checkbox" id="manual_holiday_mode"> 手動強制開啟假日模式（國定假日 / 連假用）</label>
-      <label class="check-row"><input type="checkbox" id="holiday_all_day_charge"> 假日全天離峰皆允許市電充電（不勾則依下方假日自訂時段）</label>
+      <h3 data-i18n="tou.holiday_title">🗓️ 假日模式設定</h3>
+      <label class="check-row"><input type="checkbox" id="weekend_is_holiday"> <span data-i18n="tou.weekend_holiday">週六、週日自動套用假日模式</span></label>
+      <label class="check-row"><input type="checkbox" id="manual_holiday_mode"> <span data-i18n="tou.manual_holiday">手動強制開啟假日模式（國定假日 / 連假用）</span></label>
+      <label class="check-row"><input type="checkbox" id="holiday_all_day_charge"> <span data-i18n="tou.holiday_all_day">假日全天離峰皆允許市電充電（不勾則依下方假日自訂時段）</span></label>
       <div class="field" style="max-width:360px;margin-top:8px;">
-        <label>假日自訂充電時段</label>
+        <label data-i18n="tou.holiday_win">假日自訂充電時段</label>
         <input type="text" id="holiday_windows" placeholder="00:00-23:59">
       </div>
 
       <div style="margin-top:16px;">
-        <button class="btn-primary" onclick="saveScheduleSettings()">💾 儲存排程設定</button>
+        <button class="btn-primary" onclick="saveScheduleSettings()" data-i18n="tou.sched_save">💾 儲存排程設定</button>
       </div>
     </div>
 
     <div class="panel" id="touStatsPanel">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
         <div>
-          <h3 style="margin:0;">💰 削峰填谷電費紀錄與划算度分析（近 30 天）</h3>
-          <div id="touVerdict" style="font-size:0.84rem;color:var(--warn);margin-top:4px;line-height:1.45;">分析載入中...</div>
+          <h3 style="margin:0;" data-i18n="tou.stats_title">💰 削峰填谷電費紀錄與划算度分析（近 30 天）</h3>
+          <div id="touVerdict" style="font-size:0.84rem;color:var(--warn);margin-top:4px;line-height:1.45;">...</div>
         </div>
-        <button type="button" onclick="loadTouStats()">🔄 重新計算</button>
+        <button type="button" onclick="loadTouStats()" data-i18n="tou.recalc">🔄 重新計算</button>
       </div>
       <div class="grid" id="touKpiGrid" style="margin-bottom:14px;"></div>
       <details style="margin-bottom:14px;border:1px solid var(--border);border-radius:10px;padding:10px 12px;">
-        <summary style="cursor:pointer;font-weight:600;font-size:0.9rem;">⚙️ 電價與電池折舊參數設定（預設台電簡易型二段式）</summary>
+        <summary style="cursor:pointer;font-weight:600;font-size:0.9rem;" data-i18n="tou.tariff_summary">⚙️ 電價與電池折舊參數設定（預設台電簡易型二段式）</summary>
         <div class="form-grid" style="margin-top:10px;">
-          <div class="field"><label>夏月尖峰電價 (元/度)</label><input type="number" step="0.01" id="tariff_summer_peak"></div>
-          <div class="field"><label>夏月離峰電價 (元/度)</label><input type="number" step="0.01" id="tariff_summer_offpeak"></div>
-          <div class="field"><label>非夏月尖峰電價 (元/度)</label><input type="number" step="0.01" id="tariff_nonsummer_peak"></div>
-          <div class="field"><label>非夏月離峰電價 (元/度)</label><input type="number" step="0.01" id="tariff_nonsummer_offpeak"></div>
-          <div class="field"><label>整組電池成本 (元，如 4 顆 100Ah 鉛酸)</label><input type="number" step="500" id="batt_pack_cost_ntd"></div>
-          <div class="field"><label>50% DoD 預估循環壽命 (次)</label><input type="number" step="50" id="batt_cycle_life"></div>
+          <div class="field"><label data-i18n="tou.tariff_sp">夏月尖峰電價 (元/度)</label><input type="number" step="0.01" id="tariff_summer_peak"></div>
+          <div class="field"><label data-i18n="tou.tariff_so">夏月離峰電價 (元/度)</label><input type="number" step="0.01" id="tariff_summer_offpeak"></div>
+          <div class="field"><label data-i18n="tou.tariff_np">非夏月尖峰電價 (元/度)</label><input type="number" step="0.01" id="tariff_nonsummer_peak"></div>
+          <div class="field"><label data-i18n="tou.tariff_no">非夏月離峰電價 (元/度)</label><input type="number" step="0.01" id="tariff_nonsummer_offpeak"></div>
+          <div class="field"><label data-i18n="tou.batt_cost">整組電池成本 (元，如 4 顆 100Ah 鉛酸)</label><input type="number" step="500" id="batt_pack_cost_ntd"></div>
+          <div class="field"><label data-i18n="tou.batt_cycles">50% DoD 預估循環壽命 (次)</label><input type="number" step="50" id="batt_cycle_life"></div>
         </div>
-        <button type="button" class="btn-primary" style="margin-top:10px;" onclick="saveTariffSettings()">💾 儲存電價與成本參數</button>
+        <button type="button" class="btn-primary" style="margin-top:10px;" onclick="saveTariffSettings()" data-i18n="tou.tariff_save">💾 儲存電價與成本參數</button>
       </details>
       <div style="overflow-x:auto;-webkit-overflow-scrolling:touch;">
         <table style="width:100%;border-collapse:collapse;font-size:0.83rem;min-width:560px;">
           <thead>
             <tr style="border-bottom:1px solid var(--border);color:var(--muted);text-align:left;">
-              <th style="padding:7px 6px;">類型</th>
-              <th style="padding:7px 6px;">時段</th>
-              <th style="padding:7px 6px;">耗時</th>
-              <th style="padding:7px 6px;">度數 (kWh)</th>
-              <th style="padding:7px 6px;">電價 (元/度)</th>
-              <th style="padding:7px 6px;">電費 / 省下</th>
-              <th style="padding:7px 6px;">SOC 變化</th>
+              <th style="padding:7px 6px;" data-i18n="tou.col_type">類型</th>
+              <th style="padding:7px 6px;" data-i18n="tou.col_window">時段</th>
+              <th style="padding:7px 6px;" data-i18n="tou.col_dur">耗時</th>
+              <th style="padding:7px 6px;" data-i18n="tou.col_kwh">度數 (kWh)</th>
+              <th style="padding:7px 6px;" data-i18n="tou.col_rate">電價 (元/度)</th>
+              <th style="padding:7px 6px;" data-i18n="tou.col_amt">電費 / 省下</th>
+              <th style="padding:7px 6px;" data-i18n="tou.col_soc">SOC 變化</th>
             </tr>
           </thead>
-          <tbody id="touSessionsBody"><tr><td colspan="7" style="padding:10px;color:var(--muted);">載入中...</td></tr></tbody>
+          <tbody id="touSessionsBody"><tr><td colspan="7" style="padding:10px;color:var(--muted);">...</td></tr></tbody>
         </table>
       </div>
     </div>
 
     <div class="panel">
-      <h3>📝 近期排程與控制紀錄</h3>
-      <div class="log-list" id="logList">尚無紀錄</div>
+      <h3 data-i18n="tou.logs_title">📝 近期排程與控制紀錄</h3>
+      <div class="log-list" id="logList" data-i18n="tou.no_logs">尚無紀錄</div>
     </div>
   </div>
 
@@ -610,14 +611,14 @@ body.light-mode #peakShavePanel input[type="time"],
     <div class="panel">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
         <div>
-          <h3 style="margin:0;">🎛️ 逆變器參數設定（免原廠 App）</h3>
+          <h3 style="margin:0;" data-i18n="params.title">🎛️ 逆變器參數設定（免原廠 App）</h3>
           <div style="font-size:0.84rem;color:var(--muted);margin-top:4px;">
-            <span class="badge badge-ok">可遠端寫入</span> 全部參數 <code>[00]~[31]</code>、<code>[ECO]</code> 均支援即時同步並透過 MQTT <code>CSIPAM</code> 下發逆變器（寫入後約 5~12 秒自動同步回報；請勿隨意更改 <code>[20] 波特率</code> 以免中斷通訊）。
+            <span class="badge badge-ok" data-i18n="params.badge_rw">可遠端寫入</span> <span data-i18n="params.desc">全部參數 [00]~[31]、[ECO] 均支援即時同步並透過 MQTT CSIPAM 下發逆變器（寫入後約 5~12 秒自動同步回報；請勿隨意更改 [20] 波特率以免中斷通訊）。</span>
           </div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button class="btn-primary" onclick="saveInverterParams()">💾 儲存全部參數</button>
-          <button class="btn-warn" onclick="resetDefaultInverterParams()">↺ 恢復預設值</button>
+          <button class="btn-primary" onclick="saveInverterParams()" data-i18n="params.save_all">💾 儲存全部參數</button>
+          <button class="btn-warn" onclick="resetDefaultInverterParams()" data-i18n="params.reset">↺ 恢復預設值</button>
         </div>
       </div>
       <div class="form-grid" id="inverterParamsGrid"></div>
@@ -627,63 +628,86 @@ body.light-mode #peakShavePanel input[type="time"],
   <!-- 分頁 4：帳號與系統設定 -->
   <div id="tab-sys" class="tab-pane">
 
+  <div class="panel" id="langSettingsPanel" style="margin-bottom:16px;border-left:4px solid var(--primary);">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+      <div>
+        <h3 style="margin:0;" data-i18n="sys.lang_title">🌐 介面語言設定 (Language)</h3>
+        <div style="font-size:0.84rem;color:var(--muted);margin-top:4px;" data-i18n="sys.lang_desc">預設依作業系統／瀏覽器語系自動切換，亦可手動指定顯示語言。語系檔位於 i18n/*.json，可自行修改詞彙。</div>
+      </div>
+      <button type="button" class="btn-primary" onclick="saveLanguageSettings()" data-i18n="sys.lang_save">💾 儲存語言設定</button>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label data-i18n="sys.lang_label">顯示語言</label>
+        <select id="cfg_ui_language" onchange="previewLanguage(this.value)">
+          <option value="auto" data-i18n="sys.lang_auto">自動（依作業系統／瀏覽器）</option>
+          <option value="zh-TW">繁體中文 (Traditional Chinese)</option>
+          <option value="zh-CN">简体中文 (Simplified Chinese)</option>
+          <option value="en">English</option>
+          <option value="ja">日本語 (Japanese)</option>
+          <option value="ko">한국어 (Korean)</option>
+        </select>
+      </div>
+    </div>
+  </div>
+
   <div class="panel" id="ntfySettingsPanel" style="margin-bottom:16px;">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
       <div>
-        <h3 style="margin:0;">📱 即時故障推播設定 (ntfy)</h3>
-        <div style="font-size:0.84rem;color:var(--muted);margin-top:4px;">發生離線、低電壓或高溫異常時立即推送至手機，異常解除也會補發通知。</div>
+        <h3 style="margin:0;" data-i18n="sys.ntfy_title">📱 即時故障推播設定 (ntfy)</h3>
+        <div style="font-size:0.84rem;color:var(--muted);margin-top:4px;" data-i18n="sys.ntfy_desc">發生離線、低電壓或高溫異常時立即推送至手機，異常解除也會補發通知。</div>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button type="button" class="btn-primary" onclick="saveNtfySettings()">💾 儲存推播設定</button>
-        <button type="button" class="btn-warn" onclick="testNtfyPush()">🔔 一鍵測試推播</button>
+        <button type="button" class="btn-primary" onclick="saveNtfySettings()" data-i18n="sys.ntfy_save">💾 儲存推播設定</button>
+        <button type="button" class="btn-warn" onclick="testNtfyPush()" data-i18n="sys.ntfy_test">🔔 一鍵測試推播</button>
       </div>
     </div>
     <div class="form-grid">
       <div class="field">
-        <label>故障推播開關</label>
+        <label data-i18n="sys.ntfy_switch">故障推播開關</label>
         <select id="cfg_ntfy_enabled">
-          <option value="1">開啟</option>
-          <option value="0">關閉</option>
+          <option value="1" data-i18n="common.on">開啟</option>
+          <option value="0" data-i18n="common.off">關閉</option>
         </select>
       </div>
       <div class="field field-wide">
-        <label>ntfy 推播網址（例：https://ntfy.sh/你的私密主題）</label>
+        <label data-i18n="sys.ntfy_url">ntfy 推播網址（例：https://ntfy.sh/你的私密主題）</label>
         <input type="text" id="cfg_ntfy_url" placeholder="https://ntfy.sh/gplx63k_your_secret_topic">
       </div>
     </div>
   </div>
 
     <div class="panel">
-      <h3>🔐 修改登入密碼</h3>
+      <h3 data-i18n="sys.pw_title">🔐 修改登入密碼</h3>
       <div class="form-grid">
-        <div class="field"><label>原密碼</label><input type="password" id="old_pw"></div>
-        <div class="field"><label>新密碼（至少 8 碼）</label><input type="password" id="new_pw"></div>
+        <div class="field"><label data-i18n="sys.old_pw">原密碼</label><input type="password" id="old_pw"></div>
+        <div class="field"><label data-i18n="sys.new_pw">新密碼（至少 8 碼）</label><input type="password" id="new_pw"></div>
       </div>
-      <button class="btn-primary" style="margin-top:12px;" onclick="changePassword()">更新密碼</button>
+      <button class="btn-primary" style="margin-top:12px;" onclick="changePassword()" data-i18n="sys.pw_save">更新密碼</button>
     </div>
 
     <div class="panel">
-      <h3>📧 註冊 Email 與 SMTP 寄信設定（忘記密碼自動寄送新密碼用）</h3>
+      <h3 data-i18n="sys.smtp_title">📧 註冊 Email 與 SMTP 寄信設定（忘記密碼自動寄送新密碼用）</h3>
       <div class="form-grid">
-        <div class="field"><label>管理者註冊 Email</label><input type="email" id="user_email"></div>
-        <div class="field"><label>SMTP 主機（Gmail 為 smtp.gmail.com）</label><input type="text" id="smtp_host"></div>
-        <div class="field"><label>SMTP Port（SSL 用 465 / TLS 用 587）</label><input type="number" id="smtp_port"></div>
-        <div class="field"><label>連線加密</label>
+        <div class="field"><label data-i18n="sys.user_email">管理者註冊 Email</label><input type="email" id="user_email"></div>
+        <div class="field"><label data-i18n="sys.smtp_host">SMTP 主機（Gmail 為 smtp.gmail.com）</label><input type="text" id="smtp_host"></div>
+        <div class="field"><label data-i18n="sys.smtp_port">SMTP Port（SSL 用 465 / TLS 用 587）</label><input type="number" id="smtp_port"></div>
+        <div class="field"><label data-i18n="sys.smtp_ssl">連線加密</label>
           <select id="smtp_use_ssl"><option value="1">SSL (465)</option><option value="0">STARTTLS (587)</option></select>
         </div>
-        <div class="field"><label>SMTP 帳號（寄件信箱）</label><input type="text" id="smtp_user"></div>
-        <div class="field"><label>SMTP 密碼 / Gmail 應用程式密碼（留空不變更）</label><input type="password" id="smtp_pass" placeholder="已設定則留空"></div>
+        <div class="field"><label data-i18n="sys.smtp_user">SMTP 帳號（寄件信箱）</label><input type="text" id="smtp_user"></div>
+        <div class="field"><label data-i18n="sys.smtp_pass">SMTP 密碼 / Gmail 應用程式密碼（留空不變更）</label><input type="password" id="smtp_pass" data-i18n-placeholder="sys.smtp_pass_ph" placeholder="已設定則留空"></div>
       </div>
 
       <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;">
-      <h3>🚨 系統故障告警門檻</h3>
+      <h3 data-i18n="sys.alert_title">🚨 系統故障告警門檻</h3>
       <div class="form-grid">
-        <div class="field"><label>離線超時秒數</label><input type="number" id="alert_offline_sec"></div>
-        <div class="field"><label>電池低電壓門檻 (V)</label><input type="number" step="0.1" id="alert_batt_low_v"></div>
-        <div class="field"><label>機器高溫門檻 (°C)</label><input type="number" id="alert_inv_temp"></div>
-        <div class="field"><label>控制器高溫門檻 (°C)</label><input type="number" id="alert_ctrl_temp"></div>
+        <div class="field"><label data-i18n="sys.alert_offline">離線超時秒數</label><input type="number" id="alert_offline_sec"></div>
+        <div class="field"><label data-i18n="sys.alert_batt_v">電池低電壓門檻 (V)</label><input type="number" step="0.1" id="alert_batt_low_v"></div>
+        <div class="field"><label data-i18n="sys.alert_inv_t">機器高溫門檻 (°C)</label><input type="number" id="alert_inv_temp"></div>
+        <div class="field"><label data-i18n="sys.alert_ctrl_t">控制器高溫門檻 (°C)</label><input type="number" id="alert_ctrl_temp"></div>
       </div>
-      <button class="btn-primary" style="margin-top:14px;" onclick="saveSysSettings()">💾 儲存系統設定</button>
+      <button class="btn-primary" style="margin-top:14px;" onclick="saveSysSettings()" data-i18n="sys.save">💾 儲存系統設定</button>
     </div>
   </div>
 </div>
@@ -747,6 +771,97 @@ function escHtml(s) {
     .replace(/'/g, "&#39;");
 }
 
+// ================= 多語系引擎 (純文字防 XSS 注入) =================
+const SUPPORTED_LANGS = ["zh-TW", "zh-CN", "en", "ja", "ko"];
+let I18N = {};
+let currentLang = "zh-TW";
+let _lastStatusResp = null;
+let _lastInvParams = null;
+
+function detectSystemLang() {
+  const list = (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || "en"]);
+  for (const raw of list) {
+    const l = String(raw || "").toLowerCase();
+    if (l.startsWith("zh")) {
+      if (l.includes("cn") || l.includes("sg") || l.includes("hans")) return "zh-CN";
+      return "zh-TW";
+    }
+    if (l.startsWith("ja")) return "ja";
+    if (l.startsWith("ko")) return "ko";
+    if (l.startsWith("en")) return "en";
+  }
+  return "en";
+}
+
+function resolveLang(pref) {
+  if (pref && pref !== "auto" && SUPPORTED_LANGS.includes(pref)) return pref;
+  return detectSystemLang();
+}
+
+function t(key, vars, fallback) {
+  let s = (I18N && typeof I18N[key] === "string") ? I18N[key] : (fallback !== undefined ? fallback : key);
+  if (vars && typeof vars === "object") {
+    for (const [k, v] of Object.entries(vars)) {
+      s = s.split("{" + k + "}").join(String(v == null ? "" : v));
+    }
+  }
+  return s;
+}
+
+function applyI18n() {
+  document.documentElement.lang = currentLang;
+  if (I18N["app.title"]) document.title = I18N["app.title"];
+  document.querySelectorAll("[data-i18n]").forEach(el => {
+    const key = el.getAttribute("data-i18n");
+    if (I18N[key] !== undefined) el.textContent = I18N[key];
+  });
+  document.querySelectorAll("[data-i18n-placeholder]").forEach(el => {
+    const key = el.getAttribute("data-i18n-placeholder");
+    if (I18N[key] !== undefined) el.placeholder = I18N[key];
+  });
+  document.querySelectorAll("[data-i18n-title]").forEach(el => {
+    const key = el.getAttribute("data-i18n-title");
+    if (I18N[key] !== undefined) el.title = I18N[key];
+  });
+  applyTheme(document.documentElement.getAttribute("data-theme") || "dark");
+  initUI();
+  if (_lastStatusResp) applyStatusToDOM(_lastStatusResp);
+  if (_lastInvParams && typeof renderInverterParamsForm === "function") renderInverterParamsForm(_lastInvParams);
+  if (typeof updatePeakVoltHint === "function") updatePeakVoltHint();
+  if (currentTabId === "tou" && typeof loadTouStats === "function") loadTouStats();
+}
+
+async function loadI18n(pref) {
+  const lang = resolveLang(pref);
+  try {
+    const res = await fetch("/api/i18n/" + encodeURIComponent(lang));
+    if (!res.ok) return;
+    const j = await res.json();
+    if (!j.ok || !j.messages) return;
+    I18N = j.messages;
+    currentLang = lang;
+    applyI18n();
+  } catch (e) {}
+}
+
+function previewLanguage(pref) {
+  localStorage.setItem("solar_lang", pref);
+  loadI18n(pref);
+}
+
+async function saveLanguageSettings() {
+  const pref = document.getElementById("cfg_ui_language")?.value || "auto";
+  localStorage.setItem("solar_lang", pref);
+  await loadI18n(pref);
+  const res = await fetch("/api/settings", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ ui_language: pref })
+  });
+  const j = await res.json();
+  toast(j.ok ? t("sys.lang_saved") : ("❌ " + (j.error || "")));
+}
+
 // 自動於同源寫入請求附加 X-CSRF-Token
 (function() {
   const _origFetch = window.fetch.bind(window);
@@ -768,10 +883,11 @@ function escHtml(s) {
 })();
 
 // 主題切換與記憶
-function applyTheme(t) {
-  document.documentElement.setAttribute("data-theme", t);
-  document.getElementById("themeBtn").textContent = t === "dark" ? "☀️ 明亮" : "🌙 暗黑";
-  localStorage.setItem("solar_theme", t);
+function applyTheme(theme) {
+  document.documentElement.setAttribute("data-theme", theme);
+  const btn = document.getElementById("themeBtn");
+  if (btn) btn.textContent = theme === "dark" ? t("nav.theme_light", null, "☀️ 明亮") : t("nav.theme_dark", null, "🌙 暗黑");
+  localStorage.setItem("solar_theme", theme);
   if (chartInstance) renderChart();
 }
 function toggleTheme() {
@@ -848,21 +964,24 @@ function switchTab(id, btn) {
   }, { passive: true });
 })();
 
-// 初始化 14 張儀表板卡片與歷史曲線開關
+// 初始化儀表板卡片與歷史曲線開關
 function initUI() {
   const grid = document.getElementById("metricsGrid");
-  grid.innerHTML = METRICS.map(m => `
+  grid.innerHTML = METRICS.map(m => {
+    const lbl = escHtml(t("metric." + m.key, null, m.label));
+    return `
     <div class="metric-card">
-      <div class="metric-label">${m.label}</div>
-      <div class="metric-val" id="val_${m.key}">--<span class="metric-unit">${m.unit}</span></div>
-    </div>
-  `).join("");
+      <div class="metric-label">${lbl}</div>
+      <div class="metric-val" id="val_${m.key}">--<span class="metric-unit">${escHtml(m.unit)}</span></div>
+    </div>`;
+  }).join("");
 
   const chips = document.getElementById("metricChips");
   chips.innerHTML = METRICS.map(m => {
     const act = visibleMetrics.includes(m.key) ? "active" : "";
+    const lbl = escHtml(t("metric." + m.key, null, m.label));
     return `<div class="chip ${act}" id="chip_${m.key}" onclick="toggleMetric('${m.key}')">
-      <span class="dot" style="background:${m.color}"></span>${m.label} (${m.unit})
+      <span class="dot" style="background:${m.color}"></span>${lbl} (${escHtml(m.unit)})
     </div>`;
   }).join("");
 }
@@ -875,67 +994,71 @@ function toggleMetric(key) {
   renderChart();
 }
 
+function applyStatusToDOM(j) {
+  const d = j.data;
+  METRICS.forEach(m => {
+    const el = document.getElementById("val_" + m.key);
+    if (el) el.innerHTML = `${escHtml(d[m.key])}<span class="metric-unit">${escHtml(m.unit)}</span>`;
+  });
+
+  document.getElementById("lastTime").textContent = t("nav.updated", { time: d.time_str }, "更新：" + d.time_str);
+  const modeBadge = document.getElementById("modeBadge");
+  if (d.charge_mode_code === 1) {
+    modeBadge.className = "badge badge-orange";
+    modeBadge.textContent = t("badge.chg_grid", null, "充電模式:使用市電");
+  } else if (d.charge_mode_code === 3) {
+    modeBadge.className = "badge badge-ok";
+    modeBadge.textContent = t("badge.chg_solar", null, "充電模式:使用太陽能");
+  } else {
+    modeBadge.className = "badge badge-danger";
+    modeBadge.textContent = t("badge.chg_other", { mode: d.charge_mode || t("badge.unknown", null, "未知") });
+  }
+  document.getElementById("schedReason").textContent = j.schedule_status.reason;
+  document.getElementById("lastRpc").textContent = d.last_rpc_reply ? `${d.last_rpc_reply} (${d.last_rpc_time})` : t("quick.none", null, "無");
+
+  const hasDanger = j.alerts.some(a => a.level === "danger");
+  const onlineBadge = document.getElementById("onlineBadge");
+  if (d.timestamp > 0 && !hasDanger) {
+    onlineBadge.className = "badge badge-ok"; onlineBadge.textContent = t("badge.normal", null, "系統正常");
+  } else {
+    onlineBadge.className = "badge badge-danger"; onlineBadge.textContent = hasDanger ? t("badge.alarm", null, "異常告警") : t("badge.waiting", null, "等待連線");
+  }
+
+  const banner = document.getElementById("alertBanner");
+  if (j.alerts.length > 0) {
+    banner.style.display = "block";
+    banner.innerHTML = j.alerts.map(a => `<div class="alert-item ${escHtml(a.level)}">⚠️ ${escHtml(a.msg)}</div>`).join("");
+  } else {
+    banner.style.display = "none";
+  }
+
+  const logs = j.logs || [];
+  document.getElementById("logList").innerHTML = logs.length
+    ? logs.map(l => `<div class="log-item">[${escHtml(l.time_str)}] <b>${escHtml(l.source)}</b>：${escHtml(l.message)}</div>`).join("")
+    : escHtml(t("tou.no_logs", null, "尚無紀錄"));
+
+  if (typeof renderSystemFlow === "function") renderSystemFlow(d);
+  const peakEl = document.getElementById("peakShaveLiveStatus");
+  const dashPeakEl = document.getElementById("dashPeakStatus");
+  if (j.peak_shave && j.peak_shave.text) {
+    if (peakEl) peakEl.textContent = t("tou.cur_status", { val: j.peak_shave.text }, "目前狀態：" + j.peak_shave.text);
+    if (dashPeakEl) dashPeakEl.textContent = j.peak_shave.text;
+  }
+  const smartEl = document.getElementById("smartSupplyLiveStatus");
+  const dashSmartEl = document.getElementById("dashSmartStatus");
+  if (j.smart_supply && j.smart_supply.text) {
+    if (smartEl) smartEl.textContent = t("tou.cur_status", { val: j.smart_supply.text }, "目前狀態：" + j.smart_supply.text);
+    if (dashSmartEl) dashSmartEl.textContent = j.smart_supply.text;
+  }
+}
+
 async function fetchStatus() {
   try {
     const res = await fetch("/api/status");
     if (res.status === 401) { location.href = "/login"; return; }
     const j = await res.json();
-    const d = j.data;
-
-    METRICS.forEach(m => {
-      const el = document.getElementById("val_" + m.key);
-      if (el) el.innerHTML = `${d[m.key]}<span class="metric-unit">${m.unit}</span>`;
-    });
-
-    document.getElementById("lastTime").textContent = "更新：" + d.time_str;
-    const modeBadge = document.getElementById("modeBadge");
-    if (d.charge_mode_code === 1) {
-      modeBadge.className = "badge badge-orange";
-      modeBadge.textContent = "充電模式:使用市電";
-    } else if (d.charge_mode_code === 3) {
-      modeBadge.className = "badge badge-ok";
-      modeBadge.textContent = "充電模式:使用太陽能";
-    } else {
-      modeBadge.className = "badge badge-danger";
-      modeBadge.textContent = "充電模式:" + (d.charge_mode || "未知");
-    }
-    document.getElementById("schedReason").textContent = j.schedule_status.reason;
-    document.getElementById("lastRpc").textContent = d.last_rpc_reply ? `${d.last_rpc_reply} (${d.last_rpc_time})` : "無";
-
-    const hasDanger = j.alerts.some(a => a.level === "danger");
-    const onlineBadge = document.getElementById("onlineBadge");
-    if (d.timestamp > 0 && !hasDanger) {
-      onlineBadge.className = "badge badge-ok"; onlineBadge.textContent = "系統正常";
-    } else {
-      onlineBadge.className = "badge badge-danger"; onlineBadge.textContent = hasDanger ? "異常告警" : "等待連線";
-    }
-
-    const banner = document.getElementById("alertBanner");
-    if (j.alerts.length > 0) {
-      banner.style.display = "block";
-      banner.innerHTML = j.alerts.map(a => `<div class="alert-item ${escHtml(a.level)}">⚠️ ${escHtml(a.msg)}</div>`).join("");
-    } else {
-      banner.style.display = "none";
-    }
-
-    const logs = j.logs || [];
-    document.getElementById("logList").innerHTML = logs.length
-      ? logs.map(l => `<div class="log-item">[${escHtml(l.time_str)}] <b>${escHtml(l.source)}</b>：${escHtml(l.message)}</div>`).join("")
-      : "尚無紀錄";
-
-    if (typeof renderSystemFlow === "function") renderSystemFlow(d);
-    const peakEl = document.getElementById("peakShaveLiveStatus");
-    const dashPeakEl = document.getElementById("dashPeakStatus");
-    if (j.peak_shave && j.peak_shave.text) {
-      if (peakEl) peakEl.textContent = "目前狀態：" + j.peak_shave.text;
-      if (dashPeakEl) dashPeakEl.textContent = j.peak_shave.text;
-    }
-    const smartEl = document.getElementById("smartSupplyLiveStatus");
-    const dashSmartEl = document.getElementById("dashSmartStatus");
-    if (j.smart_supply && j.smart_supply.text) {
-      if (smartEl) smartEl.textContent = "目前狀態：" + j.smart_supply.text;
-      if (dashSmartEl) dashSmartEl.textContent = j.smart_supply.text;
-    }
+    _lastStatusResp = j;
+    applyStatusToDOM(j);
     const wmBadge = document.getElementById("touWorkModeBadge");
     if (wmBadge) wmBadge.textContent = "工作模式：" + (d.work_mode || "--");
     const cmBadge = document.getElementById("touChargeModeBadge");
@@ -1156,6 +1279,8 @@ async function loadSettings() {
     cfg_smart_hold_sec: "smart_hold_sec"
   };
   Object.entries(smMap).forEach(([id, k]) => { const el = document.getElementById(id); if (el && s[k] !== undefined) el.value = String(s[k]); });
+  const langEl = document.getElementById("cfg_ui_language");
+  if (langEl && s.ui_language !== undefined) langEl.value = String(s.ui_language);
 }
 
 async function saveSmartSupplySettings() {
@@ -1194,12 +1319,12 @@ async function loadTouStats() {
     const kpi = document.getElementById("touKpiGrid");
     if (kpi) {
       kpi.innerHTML = [
-        { lbl: `填谷充電（${s.valley_fill_count} 次 / ${s.valley_fill_min} 分）`, val: `${s.valley_fill_kwh} kWh`, sub: `市電電費約 $${s.valley_fill_cost_ntd}` },
-        { lbl: `削峰放電（${s.peak_shave_count} 次 / ${s.peak_shave_min} 分）`, val: `${s.peak_shave_kwh} kWh`, sub: `省下電費約 $${s.peak_shave_saved_ntd}` },
-        { lbl: "太陽能總發電效益", val: `${s.pv_kwh} kWh`, sub: `約省下 $${s.pv_saved_ntd}` },
-        { lbl: "純電費淨結餘（省下−充電）", val: `${s.net_bill_delta_ntd >= 0 ? "+" : ""}$${s.net_bill_delta_ntd}`, sub: `電池折舊約 $${s.total_dep_cost_ntd}（$${s.dep_per_kwh_ntd}/度）` },
-        { lbl: "含電池折舊淨效益", val: `${s.net_with_dep_ntd >= 0 ? "+" : ""}$${s.net_with_dep_ntd}`, sub: `純市電套利 ${s.ns_spread_ntd}~${s.sm_spread_ntd} 元/度` }
-      ].map(c => `<div class="metric-card"><div class="metric-label">${c.lbl}</div><div class="metric-val" style="font-size:1.2rem;">${c.val}</div><div style="font-size:0.78rem;color:var(--muted);margin-top:4px;">${c.sub}</div></div>`).join("");
+        { lbl: t("tou.kpi_vf", { cnt: s.valley_fill_count, min: s.valley_fill_min }), val: `${s.valley_fill_kwh} kWh`, sub: t("tou.kpi_vf_sub", { amt: s.valley_fill_cost_ntd }) },
+        { lbl: t("tou.kpi_ps", { cnt: s.peak_shave_count, min: s.peak_shave_min }), val: `${s.peak_shave_kwh} kWh`, sub: t("tou.kpi_ps_sub", { amt: s.peak_shave_saved_ntd }) },
+        { lbl: t("tou.kpi_pv"), val: `${s.pv_kwh} kWh`, sub: t("tou.kpi_pv_sub", { amt: s.pv_saved_ntd }) },
+        { lbl: t("tou.kpi_net"), val: `${s.net_bill_delta_ntd >= 0 ? "+" : ""}$${s.net_bill_delta_ntd}`, sub: t("tou.kpi_net_sub", { dep: s.total_dep_cost_ntd, rate: s.dep_per_kwh_ntd }) },
+        { lbl: t("tou.kpi_dep"), val: `${s.net_with_dep_ntd >= 0 ? "+" : ""}$${s.net_with_dep_ntd}`, sub: t("tou.kpi_dep_sub", { ns: s.ns_spread_ntd, sm: s.sm_spread_ntd }) }
+      ].map(c => `<div class="metric-card"><div class="metric-label">${escHtml(c.lbl)}</div><div class="metric-val" style="font-size:1.2rem;">${escHtml(c.val)}</div><div style="font-size:0.78rem;color:var(--muted);margin-top:4px;">${escHtml(c.sub)}</div></div>`).join("");
     }
     const tb = document.getElementById("touSessionsBody");
     if (tb) {
@@ -1207,19 +1332,19 @@ async function loadTouStats() {
       tb.innerHTML = list.length ? list.map(it => {
         const isVf = it.type === "valley_fill";
         const tag = isVf
-          ? '<span class="badge badge-orange">填谷充電</span>'
-          : '<span class="badge badge-ok">削峰放電</span>';
+          ? `<span class="badge badge-orange">${escHtml(t("tou.tag_vf"))}</span>`
+          : `<span class="badge badge-ok">${escHtml(t("tou.tag_ps"))}</span>`;
         const amt = isVf ? `<span style="color:var(--danger);">-$${escHtml(it.amount_ntd)}</span>` : `<span style="color:var(--ok);">+$${escHtml(it.amount_ntd)}</span>`;
         return `<tr style="border-bottom:1px dashed var(--border);">
           <td style="padding:7px 6px;">${tag}</td>
           <td style="padding:7px 6px;white-space:nowrap;">${escHtml(it.start_str)} ~ ${escHtml((it.end_str || "").slice(6))}</td>
-          <td style="padding:7px 6px;">${escHtml(it.duration_min)} 分</td>
+          <td style="padding:7px 6px;">${escHtml(it.duration_min)} ${escHtml(t("tou.min_unit"))}</td>
           <td style="padding:7px 6px;">${escHtml(it.kwh)}</td>
           <td style="padding:7px 6px;">$${escHtml(it.avg_rate)}</td>
           <td style="padding:7px 6px;font-weight:600;">${amt}</td>
           <td style="padding:7px 6px;">${escHtml(it.soc_start)}% → ${escHtml(it.soc_end)}%</td>
         </tr>`;
-      }).join("") : '<tr><td colspan="7" style="padding:10px;color:var(--muted);">尚無削峰填谷紀錄</td></tr>';
+      }).join("") : `<tr><td colspan="7" style="padding:10px;color:var(--muted);">${escHtml(t("tou.no_sessions"))}</td></tr>`;
     }
   } catch (e) {}
 }
@@ -1280,6 +1405,13 @@ async function changePassword() {
 
 initUI();
 initDatePicker();
+(function bootI18n() {
+  const metaLang = document.querySelector('meta[name="ui-lang"]')?.content || "auto";
+  const pref = metaLang !== "auto" ? metaLang : (localStorage.getItem("solar_lang") || "auto");
+  const sel = document.getElementById("cfg_ui_language");
+  if (sel) sel.value = (pref === "auto" || SUPPORTED_LANGS.includes(pref)) ? pref : "auto";
+  loadI18n(pref);
+})();
 loadSettings();
 fetchStatus();
 setInterval(fetchStatus, 5000);
@@ -1322,24 +1454,26 @@ const INVERTER_PARAM_DEFS = [
 ];
 
 function renderInverterParamsForm(values) {
+_lastInvParams = values;
 const grid = document.getElementById("inverterParamsGrid");
 if (!grid) return;
 grid.innerHTML = INVERTER_PARAM_DEFS.map(def => {
 const val = values[def.key] !== undefined ? values[def.key] : "";
 const isRo = def.cap === "ro";
+const lbl = escHtml(t("param." + def.key, null, def.label));
 const badge = def.cap === "rw"
-  ? '<span class="badge badge-ok" style="margin-left:6px;font-size:0.7rem;">可遠端寫入</span>'
+  ? `<span class="badge badge-ok" style="margin-left:6px;font-size:0.7rem;">${escHtml(t("params.badge_rw", null, "可遠端寫入"))}</span>`
   : (isRo
-    ? '<span class="badge badge-primary" style="margin-left:6px;font-size:0.7rem;">即時唯讀同步</span>'
-    : '<span class="badge" style="margin-left:6px;font-size:0.7rem;background:var(--chip-bg);color:var(--muted);">僅本機紀錄</span>');
+    ? `<span class="badge badge-primary" style="margin-left:6px;font-size:0.7rem;">${escHtml(t("params.badge_ro", null, "即時唯讀同步"))}</span>`
+    : `<span class="badge" style="margin-left:6px;font-size:0.7rem;background:var(--chip-bg);color:var(--muted);">${escHtml(t("params.badge_local", null, "僅本機紀錄"))}</span>`);
 const disAttr = isRo ? 'disabled style="opacity:0.72;cursor:not-allowed;"' : '';
 if (def.type === "select") {
-  const opts = def.options.map(o => `<option value="${o}" ${String(val) === o ? "selected" : ""}>${o}</option>`).join("");
-  return `<div class="field"><label>${def.label}${badge}</label><select id="prm_${def.key}" ${disAttr}>${opts}</select></div>`;
+  const opts = def.options.map(o => `<option value="${escHtml(o)}" ${String(val) === o ? "selected" : ""}>${escHtml(o)}</option>`).join("");
+  return `<div class="field"><label>${lbl}${badge}</label><select id="prm_${def.key}" ${disAttr}>${opts}</select></div>`;
 }
 const step = def.step || 1;
 const btnDis = isRo ? 'disabled style="opacity:0.45;cursor:not-allowed;"' : '';
-return `<div class="field"><label>${escHtml(def.label)}${badge}</label><div class="num-stepper"><button type="button" ${btnDis} onclick="stepParam('${def.key}', -${step}, ${def.min}, ${def.max}, ${step})">-</button><input type="number" id="prm_${def.key}" value="${escHtml(val)}" step="${step}" min="${def.min}" max="${def.max}" ${disAttr}><button type="button" ${btnDis} onclick="stepParam('${def.key}', ${step}, ${def.min}, ${def.max}, ${step})">+</button></div></div>`;
+return `<div class="field"><label>${lbl}${badge}</label><div class="num-stepper"><button type="button" ${btnDis} onclick="stepParam('${def.key}', -${step}, ${def.min}, ${def.max}, ${step})">-</button><input type="number" id="prm_${def.key}" value="${escHtml(val)}" step="${step}" min="${def.min}" max="${def.max}" ${disAttr}><button type="button" ${btnDis} onclick="stepParam('${def.key}', ${step}, ${def.min}, ${def.max}, ${step})">+</button></div></div>`;
 }).join("");
 }
 
@@ -1493,8 +1627,8 @@ function renderSystemFlow(d) {
   // 1. 太陽能板狀態
   const pvActive = pvW > 5 || ctrlChgA > 0;
   document.getElementById("flowPvVolt").textContent = pvV.toFixed(0) + " V";
-  document.getElementById("flowPvPower").textContent = "功率：" + pvW.toFixed(1) + " W";
-  document.getElementById("flowPvStatus").textContent = pvActive ? "發電輸入中" : "無日照／待機";
+  document.getElementById("flowPvPower").textContent = t("flow.pv_power", { val: pvW.toFixed(1) });
+  document.getElementById("flowPvStatus").textContent = pvActive ? t("flow.pv_active") : t("flow.pv_idle");
   setFlowLine("linePv", pvActive ? "fwd" : "idle", "#10b981");
 
   // 2. 市電輸入與旁路判斷（優先採用後端明確的 is_bypass，涵蓋夜間旁路與白天 PV 旁路）
@@ -1509,54 +1643,54 @@ function renderSystemFlow(d) {
   const gridActive = (isBypass && gridV > 80) || (invChgA > 0 && gridV > 80);
 
   document.getElementById("flowGridVolt").textContent = gridV.toFixed(1) + " V";
-  document.getElementById("flowGridFreq").textContent = "頻率：" + gridHz.toFixed(1) + " Hz";
-  let gridStatusText = gridV > 80 ? "市電待命" : "市電離線";
+  document.getElementById("flowGridFreq").textContent = t("flow.grid_freq", { val: gridHz.toFixed(1) });
+  let gridStatusText = gridV > 80 ? t("flow.grid_standby") : t("flow.grid_offline");
   if (gridV > 80) {
-    if (isBypass && isGridChargingMode) gridStatusText = "旁路+充電 " + adjBypassA.toFixed(1) + "A";
-    else if (isBypass && invChgA > 0) gridStatusText = "旁路供電 " + adjBypassA.toFixed(1) + "A";
-    else if (isBypass) gridStatusText = "市電旁路供電";
-    else if (invChgA > 0) gridStatusText = "充電 " + invChgA + " A";
+    if (isBypass && isGridChargingMode) gridStatusText = t("flow.grid_bypass_chg", { a: adjBypassA.toFixed(1) });
+    else if (isBypass && invChgA > 0) gridStatusText = t("flow.grid_bypass_a", { a: adjBypassA.toFixed(1) });
+    else if (isBypass) gridStatusText = t("flow.grid_bypass");
+    else if (invChgA > 0) gridStatusText = t("flow.grid_chg", { a: invChgA });
   }
   document.getElementById("flowGridStatus").textContent = gridStatusText;
   setFlowLine("lineGrid", gridActive ? "fwd" : "idle", "#f59e0b");
 
   // 3. 逆變器運作模式
-  let invModeLabel = "待機模式";
-  if (isBypass && pvActive && isGridChargingMode) invModeLabel = "旁路+PV/市電充電";
-  else if (isBypass && pvActive) invModeLabel = "旁路＋PV 充電";
-  else if (isBypass && isGridChargingMode) invModeLabel = "旁路＋市電充電";
-  else if (isBypass) invModeLabel = "市電旁路模式";
-  else if (pvActive && loadPct > 0) invModeLabel = "PV 逆變模式";
-  else if (pvActive) invModeLabel = "PV 模式";
-  else if (loadPct > 0) invModeLabel = "電池逆變模式";
+  let invModeLabel = t("flow.mode_standby");
+  if (isBypass && pvActive && isGridChargingMode) invModeLabel = t("flow.mode_bypass_pv_grid");
+  else if (isBypass && pvActive) invModeLabel = t("flow.mode_bypass_pv");
+  else if (isBypass && isGridChargingMode) invModeLabel = t("flow.mode_bypass_grid");
+  else if (isBypass) invModeLabel = t("flow.mode_bypass");
+  else if (pvActive && loadPct > 0) invModeLabel = t("flow.mode_pv_inv");
+  else if (pvActive) invModeLabel = t("flow.mode_pv");
+  else if (loadPct > 0) invModeLabel = t("flow.mode_batt_inv");
   const invModeEl = document.getElementById("flowInvMode");
   invModeEl.textContent = invModeLabel;
-  invModeEl.style.fontSize = invModeLabel.length >= 8 ? "14.5px" : "17px";
-  document.getElementById("flowInvTemp").textContent = "機溫：" + invTemp.toFixed(0) + " °C";
+  invModeEl.style.fontSize = invModeLabel.length >= 10 ? "13.5px" : (invModeLabel.length >= 8 ? "14.5px" : "17px");
+  document.getElementById("flowInvTemp").textContent = t("flow.inv_temp", { val: invTemp.toFixed(0) });
 
   // 4. 家庭負載
   const loadActive = loadPct > 0 || estW > 0 || bypassLoadW > 0 || outV > 80;
   const loadWEl = document.getElementById("flowLoadW");
   if (isBypass) {
-    const bypassLabel = isGridChargingMode ? "旁路預估(含市電充電)" : "旁路預估";
-    document.getElementById("flowLoadPct").textContent = bypassLoadW > 0 ? (bypassLoadW.toFixed(0) + " W") : "旁路直供";
+    const bypassLabel = isGridChargingMode ? t("flow.load_bypass_est_chg") : t("flow.load_bypass_est");
+    document.getElementById("flowLoadPct").textContent = bypassLoadW > 0 ? (bypassLoadW.toFixed(0) + " W") : t("flow.load_bypass_direct");
     const loadTxt = bypassLoadW > 0
       ? (bypassLabel + " " + adjBypassA.toFixed(1) + "A×" + outV.toFixed(0) + "V")
-      : "由市電直接供電";
+      : t("flow.load_bypass_desc");
     loadWEl.textContent = loadTxt;
     loadWEl.style.fontSize = loadTxt.length > 16 ? "10.5px" : "12px";
-    document.getElementById("flowLoadVolt").textContent = "輸出：" + outV.toFixed(1) + " V";
+    document.getElementById("flowLoadVolt").textContent = t("flow.load_out", { val: outV.toFixed(1) });
   } else {
     document.getElementById("flowLoadPct").textContent = loadPct.toFixed(0) + " %";
-    loadWEl.textContent = "估算功率：" + estW.toFixed(0) + " W";
+    loadWEl.textContent = t("flow.load_est", { val: estW.toFixed(0) });
     loadWEl.style.fontSize = "12px";
-    document.getElementById("flowLoadVolt").textContent = "輸出：" + outV.toFixed(1) + " V";
+    document.getElementById("flowLoadVolt").textContent = t("flow.load_out", { val: outV.toFixed(1) });
   }
   setFlowLine("lineLoad", loadActive ? "fwd" : "idle", "#38bdf8");
 
   // 5. 儲能電池與充放電方向（旁路模式負載由市電直供，不應扣減負載功率）
   document.getElementById("flowBattSoc").textContent = battSoc.toFixed(0) + " %";
-  document.getElementById("flowBattVolt").textContent = "電壓：" + battV.toFixed(1) + " V";
+  document.getElementById("flowBattVolt").textContent = t("flow.batt_volt", { val: battV.toFixed(1) });
   const bar = document.getElementById("flowBattBar");
   if (bar) {
     const pct = Math.max(5, Math.min(100, battSoc));
@@ -1570,41 +1704,41 @@ function renderSystemFlow(d) {
   const pvDcW = battV * ctrlChgA;
   if (isBypass) {
     if (ctrlChgA > 0 && isGridCharging) {
-      battStateEl.textContent = "PV+市電充電 " + pvDcW.toFixed(0) + "W";
+      battStateEl.textContent = t("flow.batt_pv_grid_chg", { w: pvDcW.toFixed(0) });
       battStateEl.style.fill = "#22c55e";
       setFlowLine("lineBatt", "fwd", "#22c55e");
     } else if (ctrlChgA > 0) {
-      battStateEl.textContent = "太陽能充電 " + pvDcW.toFixed(0) + "W";
+      battStateEl.textContent = t("flow.batt_pv_chg", { w: pvDcW.toFixed(0) });
       battStateEl.style.fill = "#22c55e";
       setFlowLine("lineBatt", "fwd", "#22c55e");
     } else if (isGridCharging) {
-      battStateEl.textContent = "市電充電中";
+      battStateEl.textContent = t("flow.batt_grid_chg");
       battStateEl.style.fill = "#22c55e";
       setFlowLine("lineBatt", "fwd", "#22c55e");
     } else {
-      battStateEl.textContent = "待機／未充電";
+      battStateEl.textContent = t("flow.batt_standby");
       battStateEl.style.fill = "#94a3b8";
       setFlowLine("lineBatt", "idle", "#22c55e");
     }
   } else {
     const netBattW = pvDcW - estW;
     if (estW > 30 && netBattW < -30) {
-      battStateEl.textContent = "放電供電 " + Math.abs(netBattW).toFixed(0) + "W";
+      battStateEl.textContent = t("flow.batt_disch", { w: Math.abs(netBattW).toFixed(0) });
       battStateEl.style.fill = "#f97316";
       setFlowLine("lineBatt", "rev", "#f97316");
     } else if (ctrlChgA > 0 && netBattW > 30) {
-      battStateEl.textContent = "淨充電中 " + netBattW.toFixed(0) + "W";
+      battStateEl.textContent = t("flow.batt_net_chg", { w: netBattW.toFixed(0) });
       battStateEl.style.fill = "#22c55e";
       setFlowLine("lineBatt", "fwd", "#22c55e");
     } else {
-      battStateEl.textContent = "浮充／待機";
+      battStateEl.textContent = t("flow.batt_float");
       battStateEl.style.fill = "#94a3b8";
       setFlowLine("lineBatt", "idle", "#22c55e");
     }
   }
 
   const upd = document.getElementById("flowUpdatedText");
-  if (upd && d.time_str) upd.textContent = "更新時間：" + d.time_str;
+  if (upd && d.time_str) upd.textContent = t("flow.updated", { time: d.time_str });
 }
 
 
@@ -1613,7 +1747,7 @@ function updatePeakVoltHint() {
   const v12 = parseFloat(document.getElementById("cfg_peak_shave_min_volt_12v")?.value || "11.0");
   const hint = document.getElementById("peakVolt48Hint");
   if (hint && !Number.isNaN(v12)) {
-    hint.textContent = "對應 48V 系統保護門檻：" + (v12 * 4).toFixed(1) + " V（任一門檻達成即停止放電）";
+    hint.textContent = t("tou.peak_v48_hint", { v: (v12 * 4).toFixed(1) });
   }
 }
 
