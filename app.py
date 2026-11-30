@@ -1200,11 +1200,16 @@ smart_supply_runtime = {"state": "disabled", "text": "未啟用"}
 _smart_low_batt_locked = False
 _smart_overload_hits = 0
 _smart_last_switch_ts = 0
+_smart_sol_enter_ts = 0
+_smart_probe_fail_ts = 0
+_smart_last_work_code = 0
 _smart_last_state = None
+_SMART_SOL_WARMUP_SEC = 90
 
 def evaluate_smart_supply(cfg, tou_target_mode=None):
     global smart_supply_runtime, last_work_mode_cmd_ts
-    global _smart_low_batt_locked, _smart_overload_hits, _smart_last_switch_ts, _smart_last_state
+    global _smart_low_batt_locked, _smart_overload_hits, _smart_last_switch_ts
+    global _smart_sol_enter_ts, _smart_probe_fail_ts, _smart_last_work_code, _smart_last_state
 
     if cfg.get("smart_supply_enabled", "1") != "1":
         _smart_low_batt_locked = False
@@ -1249,10 +1254,18 @@ def evaluate_smart_supply(cfg, tou_target_mode=None):
     cur_work_code = int(data.get("work_mode_code", 0) or 0)
     cur_soc = float(data.get("battery_soc", 0) or 0)
     cur_v = float(data.get("battery_voltage", 0) or 0)
+    pv_v = float(data.get("pv_voltage", 0) or 0)
     pv_w = float(data.get("pv_power", 0) or 0)
     est_w = float(data.get("est_output_w", 0) or 0)
     is_bypass = bool(data.get("is_bypass", False))
     net_disch_w = max(0.0, est_w - pv_w) if (not is_bypass) else 0.0
+
+    # 偵測進入 SOL（含手動切換），給予 MPPT 90 秒拉升暖機期，避免剛切入就因 PV=0W 被踢回 UTI
+    if cur_work_code == 2 and _smart_last_work_code != 2:
+        _smart_sol_enter_ts = now_ts
+        _smart_overload_hits = 0
+    _smart_last_work_code = cur_work_code
+    in_sol_warmup = (cur_work_code == 2) and ((now_ts - _smart_sol_enter_ts) < _SMART_SOL_WARMUP_SEC)
 
     recover_soc = min(92.0, min_soc + 10.0)
     if cur_soc <= min_soc or (cur_v > 10.0 and cur_v <= 48.0):
@@ -1260,26 +1273,42 @@ def evaluate_smart_supply(cfg, tou_target_mode=None):
     elif _smart_low_batt_locked and cur_soc >= recover_soc and cur_v >= 49.0:
         _smart_low_batt_locked = False
 
-    if (not is_bypass) and net_disch_w > max_disch_w:
+    if (not is_bypass) and (not in_sol_warmup) and net_disch_w > max_disch_w:
         _smart_overload_hits += 1
     else:
         _smart_overload_hits = 0
+
+    # 電池在 UTI 旁路模式下已滿電／高電量時，MPPT 會自動降載至 0W，需改以開路日照電壓 (Voc >= 80V) 判斷有太陽
+    has_sun_voc = (pv_v >= 80.0)
+    batt_full_or_high = (cur_soc >= 85.0 or cur_v >= 53.0)
+    probe_cooldown = max(hold_sec, 600)
 
     target_mode = None
     if _smart_low_batt_locked:
         target_mode = "UTI"
         new_state = "uti_low_batt"
         text = f"市電保護 UTI（電量 {cur_soc:.0f}% / {cur_v:.1f}V，回充至 ≥{recover_soc:.0f}% 再啟用太陽能）"
-    elif _smart_overload_hits >= 2:
-        target_mode = "UTI"
-        new_state = "uti_pv_short"
-        text = f"太陽能不足改走市電 UTI（PV {pv_w:.0f}W < 負載 {est_w:.0f}W，避免抽乾電池）"
-    elif pv_w < 30.0:
-        target_mode = "UTI"
-        new_state = "uti_no_pv"
-        text = f"無日照走市電旁路 UTI（保留電池電量 {cur_soc:.0f}%）"
-    elif cur_work_code != 2:
-        # 目前在 UTI/SBU，只有日照充足且足以支撐大部分負載、並過冷卻期才切 SOL
+    elif in_sol_warmup:
+        rem = int(_SMART_SOL_WARMUP_SEC - (now_ts - _smart_sol_enter_ts))
+        new_state = "sol_warmup"
+        text = f"太陽能啟動暖機中 SOL（PV {pv_v:.0f}V / {pv_w:.0f}W，等待 MPPT 拉升 {rem}s）"
+    elif cur_work_code == 2:
+        # 目前已在 SOL 太陽能供電模式
+        if _smart_overload_hits >= 2:
+            target_mode = "UTI"
+            new_state = "uti_pv_short"
+            _smart_probe_fail_ts = now_ts
+            text = f"太陽能不足改走市電 UTI（PV {pv_w:.0f}W < 負載 {est_w:.0f}W，避免抽乾電池）"
+        elif pv_w < 30.0 and (not has_sun_voc or est_w > 50.0):
+            target_mode = "UTI"
+            new_state = "uti_no_pv"
+            _smart_probe_fail_ts = now_ts
+            text = f"無日照走市電旁路 UTI（保留電池電量 {cur_soc:.0f}%）"
+        else:
+            new_state = "sol_active"
+            text = f"太陽能供電中 SOL（PV {pv_w:.0f}W / 負載 {est_w:.0f}W，電池 {cur_soc:.0f}%）"
+    else:
+        # 目前在 UTI / SBU，判斷是否應切回 SOL
         if pv_w >= min_pv_w and pv_w >= (est_w * 0.75):
             if (now_ts - _smart_last_switch_ts) >= hold_sec:
                 target_mode = "SOL"
@@ -1289,14 +1318,27 @@ def evaluate_smart_supply(cfg, tou_target_mode=None):
                 rem = int(hold_sec - (now_ts - _smart_last_switch_ts))
                 new_state = "uti_cooldown"
                 text = f"市電旁路 UTI（日照已達 {pv_w:.0f}W，防抖動倒數 {rem} 秒後切 SOL）"
+        elif has_sun_voc and batt_full_or_high:
+            # 電池已飽滿且太陽能板開路電壓達 80V+：主動切 SOL 喚醒 MPPT 供電，打破滿電 0W 死結
+            wait_left = max(
+                hold_sec - (now_ts - _smart_last_switch_ts),
+                probe_cooldown - (now_ts - _smart_probe_fail_ts),
+            )
+            if wait_left <= 0:
+                target_mode = "SOL"
+                new_state = "sol_active"
+                text = f"日照電壓充足啟用太陽能 SOL（PV {pv_v:.0f}V、電池 {cur_soc:.0f}% 已飽，喚醒 MPPT 供電）"
+            else:
+                new_state = "uti_cooldown"
+                text = f"市電旁路 UTI（PV {pv_v:.0f}V 有日照，冷卻倒數 {int(wait_left)} 秒後喚醒 SOL）"
+        elif pv_w < 30.0:
+            target_mode = "UTI"
+            new_state = "uti_no_pv"
+            text = f"無日照走市電旁路 UTI（保留電池電量 {cur_soc:.0f}%）"
         else:
             target_mode = "UTI"
             new_state = "uti_pv_charge"
             text = f"市電供電＋太陽能充電 UTI（PV {pv_w:.0f}W 尚低於負載 {est_w:.0f}W，不抽電池）"
-    else:
-        # 已在 SOL 且未超載、未低電
-        new_state = "sol_active"
-        text = f"太陽能供電中 SOL（PV {pv_w:.0f}W / 負載 {est_w:.0f}W，電池 {cur_soc:.0f}%）"
 
     smart_supply_runtime = {"state": new_state, "text": text}
 
@@ -1308,6 +1350,7 @@ def evaluate_smart_supply(cfg, tou_target_mode=None):
         send_rpc_command(CMD_MODE_SOL, source="智慧供電", desc=f"切換太陽能優先 (SOL)｜{text}")
         last_work_mode_cmd_ts = now_ts
         _smart_last_switch_ts = now_ts
+        _smart_sol_enter_ts = now_ts
 
     if _smart_last_state != new_state:
         prev = _smart_last_state
@@ -1595,15 +1638,15 @@ def api_save_peak_shave():
 def _get_tariff_rate_at(ts: int, cfg: dict):
     dt = datetime.datetime.fromtimestamp(ts)
     is_summer = 6 <= dt.month <= 9
+    # 台電時間電價計費規則：週六、週日全日皆屬離峰時段（不受充電排程開關影響）；
+    # 若手動開啟假日模式，今日亦視為離峰計價。
     is_weekend = dt.weekday() >= 5
-    is_holiday = (cfg.get("weekend_is_holiday") == "1" and is_weekend)
+    is_manual_today = (cfg.get("manual_holiday_mode") == "1" and dt.date() == datetime.date.today())
     now_min = dt.hour * 60 + dt.minute
-    if is_holiday and cfg.get("holiday_all_day_charge") == "1":
+    if is_weekend or is_manual_today:
         is_offpeak = True
-    elif is_holiday:
-        is_offpeak = is_in_windows(now_min, cfg.get("holiday_windows", ""))
     else:
-        win_str = cfg.get("summer_windows", "") if is_summer else cfg.get("nonsummer_windows", "")
+        win_str = cfg.get("summer_windows", "00:00-09:00") if is_summer else cfg.get("nonsummer_windows", "00:00-06:00,11:00-14:00")
         is_offpeak = is_in_windows(now_min, win_str)
 
     if is_summer:
@@ -1651,9 +1694,11 @@ def api_tou_stats():
         sess["duration_min"] = round(dur_sec / 60.0, 1)
         sess["start_str"] = datetime.datetime.fromtimestamp(sess["start_ts"]).strftime("%m-%d %H:%M")
         sess["end_str"] = datetime.datetime.fromtimestamp(sess["end_ts"]).strftime("%m-%d %H:%M")
-        sess["kwh"] = round(sess["kwh"], 3)
-        sess["amount_ntd"] = round(sess["amount_ntd"], 2)
-        sess["avg_rate"] = round(sess["amount_ntd"] / sess["kwh"], 2) if sess["kwh"] > 0.001 else round(sess["last_rate"], 2)
+        raw_kwh = sess["kwh"]
+        raw_amt = sess["amount_ntd"]
+        sess["avg_rate"] = round(raw_amt / raw_kwh, 2) if raw_kwh > 1e-6 else round(sess["last_rate"], 2)
+        sess["kwh"] = round(raw_kwh, 3)
+        sess["amount_ntd"] = round(raw_amt, 2)
         sessions.append(sess)
 
     prev = None
@@ -1793,7 +1838,7 @@ def api_tou_stats():
             "sm_spread_ntd": sm_spread,
             "verdict": verdict,
         },
-        "sessions": list(reversed(sessions[-50:])),
+        "sessions": list(reversed(sessions)),
     })
 
 @app.route("/api/status")
@@ -2380,6 +2425,18 @@ if "_orig_parse_vphbq" not in globals() and "parse_vphbq" in globals():
             inv_a = float(d.get('inv_charge_current', 0) or 0)
             if cur_est_w <= 1.0 and load_pct == 0 and in_v > 80 and out_v > 80:
                 d['est_output_w'] = round((inv_a + 2.2) * out_v, 1)
+            # 非旁路逆變模式下，GPLX6.3K 的 raw[29] 負載百分比對 220V/高瓦數負載（如電熱水器）常低報：
+            # 當電池處於滿電浮充 (>=55.0V) 或重載壓降 (<=52.8V) 且 PV 功率明顯高於回報負載時，
+            # 依能量守恆以 PV 實發功率 (×0.92 逆變效率) 與壓降補貼修正估算輸出功率，還原真實峰值。
+            elif not d.get('is_bypass', False):
+                pv_w = float(d.get('pv_power', 0) or 0)
+                batt_v = float(d.get('battery_voltage', 0) or 0)
+                if pv_w > cur_est_w and (batt_v >= 55.0 or (batt_v > 40.0 and batt_v <= 52.8)):
+                    sag_assist = min(600.0, max(0.0, (52.8 - batt_v) * 180.0)) if (batt_v <= 52.5 and pv_w >= 700.0) else 0.0
+                    adj_w = round(pv_w * 0.92 + sag_assist, 1)
+                    if adj_w > cur_est_w:
+                        d['est_output_w'] = adj_w
+                        d['load_percent'] = min(100, int(round((adj_w / 6500.0) * 100.0)))
         # 重新推估無太陽能時的剩餘可用時數（涵蓋夜間旁路功率重算後的值）
         if isinstance(d, dict):
             est_w = float(d.get('est_output_w', 0) or 0)

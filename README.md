@@ -1,5 +1,7 @@
 # Solar_Station_Hi_Jack — 太陽能逆變器本地攔截監控與智慧控制系統
 
+> 🌐 **Language / 語言**：**繁體中文** | [English](README.en.md) ｜ 📋 [更新紀錄 (CHANGELOG)](CHANGELOG.md)
+
 本專案用於攔截 **四色光伏 RWB1 Wi-Fi 採集器（DTU）** 上傳至原廠雲端的 MQTT 封包，改由本機 **Mosquitto + Flask + SQLite** 完全離線接收、解析與控制 **GPLX6.3K（及相容 VPHBQ / CSIPAM 協議之混合逆變器）**，並提供手機與桌機皆可順暢操作的網頁控制台。
 
 ---

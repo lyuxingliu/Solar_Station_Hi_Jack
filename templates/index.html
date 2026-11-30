@@ -418,6 +418,11 @@ body.light-mode #peakShavePanel input[type="time"],
             <input type="range" id="lineWidthSlider" min="0.4" max="3.0" step="0.1" value="0.8" oninput="updateLineWidth(this.value)" style="width:76px;accent-color:var(--primary);cursor:pointer;">
             <span id="lineWidthVal" style="min-width:34px;font-weight:600;color:var(--text);">0.8px</span>
           </label>
+          <span style="display:inline-flex;align-items:center;gap:4px;margin-left:4px;">
+            <button type="button" onclick="zoomChart(0.65)" data-i18n-title="hist.zoom_in" title="放大">🔍+</button>
+            <button type="button" onclick="zoomChart(1.54)" data-i18n-title="hist.zoom_out" title="縮小">🔍−</button>
+            <button type="button" onclick="resetChartZoom()" data-i18n-title="hist.zoom_reset" title="重設縮放" id="btnZoomReset">↺ 100%</button>
+          </span>
         </div>
       </div>
       <div class="chip-wrap" id="metricChips"></div>
@@ -563,7 +568,7 @@ body.light-mode #peakShavePanel input[type="time"],
     <div class="panel" id="touStatsPanel">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
         <div>
-          <h3 style="margin:0;" data-i18n="tou.stats_title">💰 削峰填谷電費紀錄與划算度分析（近 30 天）</h3>
+          <h3 style="margin:0;" data-i18n="tou.stats_title">💰 市電充電與電池放電電費分析（近 30 天）</h3>
           <div id="touVerdict" style="font-size:0.84rem;color:var(--warn);margin-top:4px;line-height:1.45;">...</div>
         </div>
         <button type="button" onclick="loadTouStats()" data-i18n="tou.recalc">🔄 重新計算</button>
@@ -596,6 +601,18 @@ body.light-mode #peakShavePanel input[type="time"],
           </thead>
           <tbody id="touSessionsBody"><tr><td colspan="7" style="padding:10px;color:var(--muted);">...</td></tr></tbody>
         </table>
+      </div>
+      <div id="touPagination" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px;font-size:0.83rem;color:var(--muted);">
+        <div id="touPageInfo">--</div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <select id="touPageSize" onchange="setTouPageSize(this.value)" style="padding:5px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:0.82rem;">
+            <option value="15" selected>15 / page</option>
+            <option value="30">30 / page</option>
+            <option value="50">50 / page</option>
+          </select>
+          <button type="button" id="touPrevBtn" onclick="goTouPage(-1)" data-i18n="tou.page_prev">◀ 上一頁</button>
+          <button type="button" id="touNextBtn" onclick="goTouPage(1)" data-i18n="tou.page_next">下一頁 ▶</button>
+        </div>
       </div>
     </div>
 
@@ -1097,6 +1114,148 @@ function goToday(btn) {
   loadHistory("day", btn);
 }
 
+let chartZoom = { start: 0, end: null };
+
+function updateZoomBadge() {
+  const btn = document.getElementById("btnZoomReset");
+  if (!btn || !cachedHistory || !cachedHistory.labels) return;
+  const total = cachedHistory.labels.length;
+  const s = Math.max(0, chartZoom.start || 0);
+  const e = (chartZoom.end == null || chartZoom.end > total) ? total : chartZoom.end;
+  const span = Math.max(1, e - s);
+  const ratio = total > 0 ? Math.round((total / span) * 100) : 100;
+  btn.textContent = ratio <= 102 ? "↺ 100%" : `↺ ${ratio}%`;
+}
+
+function zoomChart(scaleFactor, anchorRatio = 0.5) {
+  if (!cachedHistory || !cachedHistory.labels || cachedHistory.labels.length < 6) return;
+  const total = cachedHistory.labels.length;
+  const curS = Math.max(0, chartZoom.start || 0);
+  const curE = (chartZoom.end == null || chartZoom.end > total) ? total : chartZoom.end;
+  const curSpan = Math.max(6, curE - curS);
+  const minSpan = Math.min(total, Math.max(12, Math.floor(total * 0.04)));
+  const nextSpan = Math.max(minSpan, Math.min(total, Math.round(curSpan * scaleFactor)));
+  if (nextSpan >= total) {
+    chartZoom = { start: 0, end: total };
+  } else {
+    const center = curS + curSpan * Math.max(0, Math.min(1, anchorRatio));
+    let nextS = Math.round(center - nextSpan * anchorRatio);
+    nextS = Math.max(0, Math.min(total - nextSpan, nextS));
+    chartZoom = { start: nextS, end: nextS + nextSpan };
+  }
+  renderChart();
+}
+
+function panChart(deltaIdx) {
+  if (!cachedHistory || !cachedHistory.labels) return;
+  const total = cachedHistory.labels.length;
+  const curS = Math.max(0, chartZoom.start || 0);
+  const curE = (chartZoom.end == null || chartZoom.end > total) ? total : chartZoom.end;
+  const span = curE - curS;
+  if (span >= total) return;
+  const nextS = Math.max(0, Math.min(total - span, curS + deltaIdx));
+  if (nextS !== curS) {
+    chartZoom = { start: nextS, end: nextS + span };
+    renderChart();
+  }
+}
+
+function resetChartZoom() {
+  chartZoom = { start: 0, end: null };
+  renderChart();
+}
+
+// 滑鼠滾輪縮放、拖曳平移，以及手機雙指縮放與單指平移
+(function initChartZoomInteractions() {
+  window.addEventListener("DOMContentLoaded", () => {
+    const canvas = document.getElementById("histChart");
+    if (!canvas) return;
+    canvas.style.touchAction = "pan-y";
+
+    canvas.addEventListener("wheel", (e) => {
+      if (!cachedHistory || !cachedHistory.labels || cachedHistory.labels.length < 6) return;
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const anchor = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
+      zoomChart(e.deltaY < 0 ? 0.78 : 1.28, anchor);
+    }, { passive: false });
+
+    let dragX = null;
+    canvas.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      dragX = e.clientX;
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (dragX === null || !cachedHistory || !cachedHistory.labels) return;
+      const dx = e.clientX - dragX;
+      if (Math.abs(dx) < 8) return;
+      const rect = canvas.getBoundingClientRect();
+      const total = cachedHistory.labels.length;
+      const curS = Math.max(0, chartZoom.start || 0);
+      const curE = (chartZoom.end == null || chartZoom.end > total) ? total : chartZoom.end;
+      const span = curE - curS;
+      if (span < total && rect.width > 0) {
+        const shift = Math.round((-dx / rect.width) * span);
+        if (shift !== 0) {
+          panChart(shift);
+          dragX = e.clientX;
+        }
+      }
+    });
+    window.addEventListener("mouseup", () => { dragX = null; });
+
+    let pinchDist = null, touchDragX = null;
+    canvas.addEventListener("touchstart", (e) => {
+      if (e.touches.length === 2) {
+        pinchDist = Math.hypot(
+          e.touches[0].clientX - e.touches[1].clientX,
+          e.touches[0].clientY - e.touches[1].clientY
+        );
+        touchDragX = null;
+      } else if (e.touches.length === 1) {
+        touchDragX = e.touches[0].clientX;
+        pinchDist = null;
+      }
+    }, { passive: true });
+
+    canvas.addEventListener("touchmove", (e) => {
+      if (!cachedHistory || !cachedHistory.labels) return;
+      const rect = canvas.getBoundingClientRect();
+      if (e.touches.length === 2 && pinchDist) {
+        e.preventDefault();
+        const curDist = Math.hypot(
+          e.touches[0].clientX - e.touches[1].clientX,
+          e.touches[0].clientY - e.touches[1].clientY
+        );
+        if (Math.abs(curDist - pinchDist) > 12) {
+          const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+          const anchor = rect.width > 0 ? (midX - rect.left) / rect.width : 0.5;
+          zoomChart(curDist > pinchDist ? 0.84 : 1.19, anchor);
+          pinchDist = curDist;
+        }
+      } else if (e.touches.length === 1 && touchDragX !== null) {
+        const total = cachedHistory.labels.length;
+        const curS = Math.max(0, chartZoom.start || 0);
+        const curE = (chartZoom.end == null || chartZoom.end > total) ? total : chartZoom.end;
+        const span = curE - curS;
+        if (span < total && rect.width > 0) {
+          const dx = e.touches[0].clientX - touchDragX;
+          if (Math.abs(dx) >= 10) {
+            e.preventDefault();
+            const shift = Math.round((-dx / rect.width) * span);
+            if (shift !== 0) {
+              panChart(shift);
+              touchDragX = e.touches[0].clientX;
+            }
+          }
+        }
+      }
+    }, { passive: false });
+
+    canvas.addEventListener("touchend", () => { pinchDist = null; touchDragX = null; }, { passive: true });
+  });
+})();
+
 async function loadHistory(range, btn) {
   currentRange = range;
   document.querySelectorAll(".range-btn").forEach(b => b.classList.remove("btn-primary"));
@@ -1113,6 +1272,7 @@ async function loadHistory(range, btn) {
   if (j.ok) {
     cachedMode = j.mode || range;
     cachedHistory = j.history;
+    chartZoom = { start: 0, end: null };
     renderChart();
   }
 }
@@ -1123,6 +1283,14 @@ function renderChart() {
   const gridColor = isDark ? "rgba(148,163,184,0.14)" : "rgba(15,23,42,0.08)";
   const textColor = isDark ? "#cbd5e1" : "#334155";
   const isDay = cachedMode === "day";
+
+  const allLabels = cachedHistory.labels || [];
+  const totalLen = allLabels.length;
+  const zStart = Math.max(0, Math.min(chartZoom.start || 0, Math.max(0, totalLen - 2)));
+  const zEnd = (chartZoom.end == null || chartZoom.end > totalLen) ? totalLen : Math.max(zStart + 2, chartZoom.end);
+  const isZoomed = (zStart > 0 || zEnd < totalLen);
+  const slicedLabels = allLabels.slice(zStart, zEnd);
+  updateZoomBadge();
 
   const activeMetrics = METRICS.filter(m => visibleMetrics.includes(m.key));
   const hasPowerAxis = activeMetrics.some(m => m.unit === "W");
@@ -1137,10 +1305,10 @@ function renderChart() {
     else if ((m.unit === "kWh" || m.unit === "h") && hasMainYAxis) axisId = "ySmall";
 
     const rawArr = Array.isArray(cachedHistory.series[m.key]) ? cachedHistory.series[m.key] : [];
-    const normArr = rawArr.map(v => (v === undefined || v === null || Number.isNaN(Number(v))) ? null : Number(v));
+    const normArr = rawArr.slice(zStart, zEnd).map(v => (v === undefined || v === null || Number.isNaN(Number(v))) ? null : Number(v));
 
     return {
-      label: `${m.label} (${m.unit})`,
+      label: `${t("metric." + m.key, null, m.label)} (${m.unit})`,
       data: normArr,
       yAxisID: axisId,
       borderColor: m.color,
@@ -1154,7 +1322,7 @@ function renderChart() {
   });
 
   const dayTicks = new Set(["00:00", "05:00", "10:00", "15:00", "20:00", "23:59"]);
-  const xTicks = isDay
+  const xTicks = (isDay && !isZoomed)
     ? {
         color: textColor,
         autoSkip: false,
@@ -1164,20 +1332,21 @@ function renderChart() {
           return dayTicks.has(lbl) ? lbl : "";
         }
       }
-    : { color: textColor, maxTicksLimit: 10 };
+    : { color: textColor, maxTicksLimit: 10, maxRotation: 0 };
 
   if (chartInstance) chartInstance.destroy();
   const ctx = document.getElementById("histChart").getContext("2d");
   chartInstance = new Chart(ctx, {
     type: "line",
-    data: { labels: cachedHistory.labels || [], datasets },
+    data: { labels: slicedLabels, datasets },
     options: {
       responsive: true,
       maintainAspectRatio: false,
+      animation: isZoomed ? false : undefined,
       interaction: { mode: "index", intersect: false },
       plugins: { legend: { labels: { color: textColor, boxWidth: 14 } } },
       scales: {
-        x: { ticks: xTicks, grid: { color: (ctx) => (isDay ? (ctx.tick && ctx.tick.label ? gridColor : "transparent") : gridColor) } },
+        x: { ticks: xTicks, grid: { color: (ctx) => ((isDay && !isZoomed) ? (ctx.tick && ctx.tick.label ? gridColor : "transparent") : gridColor) } },
         y: {
           type: "linear",
           position: "left",
@@ -1307,6 +1476,63 @@ async function saveTariffSettings() {
   loadTouStats();
 }
 
+let _touAllSessions = [];
+let _touPage = 1;
+let _touPageSize = 15;
+
+function renderTouSessionsPage() {
+  const tb = document.getElementById("touSessionsBody");
+  const infoEl = document.getElementById("touPageInfo");
+  const prevBtn = document.getElementById("touPrevBtn");
+  const nextBtn = document.getElementById("touNextBtn");
+  const pagBox = document.getElementById("touPagination");
+  if (!tb) return;
+
+  const total = _touAllSessions.length;
+  const totalPages = Math.max(1, Math.ceil(total / _touPageSize));
+  if (_touPage > totalPages) _touPage = totalPages;
+  if (_touPage < 1) _touPage = 1;
+
+  const startIdx = (_touPage - 1) * _touPageSize;
+  const pageList = _touAllSessions.slice(startIdx, startIdx + _touPageSize);
+
+  tb.innerHTML = pageList.length ? pageList.map(it => {
+    const isVf = it.type === "valley_fill";
+    const tag = isVf
+      ? `<span class="badge badge-orange">${escHtml(t("tou.tag_vf"))}</span>`
+      : `<span class="badge badge-ok">${escHtml(t("tou.tag_ps"))}</span>`;
+    const amt = isVf ? `<span style="color:var(--danger);">-$${escHtml(it.amount_ntd)}</span>` : `<span style="color:var(--ok);">+$${escHtml(it.amount_ntd)}</span>`;
+    return `<tr style="border-bottom:1px dashed var(--border);">
+      <td style="padding:7px 6px;">${tag}</td>
+      <td style="padding:7px 6px;white-space:nowrap;">${escHtml(it.start_str)} ~ ${escHtml((it.end_str || "").slice(6))}</td>
+      <td style="padding:7px 6px;">${escHtml(it.duration_min)} ${escHtml(t("tou.min_unit"))}</td>
+      <td style="padding:7px 6px;">${escHtml(it.kwh)}</td>
+      <td style="padding:7px 6px;">$${escHtml(it.avg_rate)}</td>
+      <td style="padding:7px 6px;font-weight:600;">${amt}</td>
+      <td style="padding:7px 6px;">${escHtml(it.soc_start)}% → ${escHtml(it.soc_end)}%</td>
+    </tr>`;
+  }).join("") : `<tr><td colspan="7" style="padding:10px;color:var(--muted);">${escHtml(t("tou.no_sessions"))}</td></tr>`;
+
+  if (pagBox) pagBox.style.display = total > 0 ? "flex" : "none";
+  if (infoEl) infoEl.textContent = t("tou.page_info", { page: _touPage, totalPages, total });
+  if (prevBtn) { prevBtn.disabled = _touPage <= 1; prevBtn.style.opacity = _touPage <= 1 ? "0.45" : "1"; }
+  if (nextBtn) { nextBtn.disabled = _touPage >= totalPages; nextBtn.style.opacity = _touPage >= totalPages ? "0.45" : "1"; }
+}
+
+function goTouPage(delta) {
+  _touPage += delta;
+  renderTouSessionsPage();
+}
+
+function setTouPageSize(val) {
+  const n = parseInt(val, 10);
+  if (n > 0) {
+    _touPageSize = n;
+    _touPage = 1;
+    renderTouSessionsPage();
+  }
+}
+
 async function loadTouStats() {
   try {
     const res = await fetch("/api/tou_stats?days=30");
@@ -1328,23 +1554,9 @@ async function loadTouStats() {
     }
     const tb = document.getElementById("touSessionsBody");
     if (tb) {
-      const list = j.sessions || [];
-      tb.innerHTML = list.length ? list.map(it => {
-        const isVf = it.type === "valley_fill";
-        const tag = isVf
-          ? `<span class="badge badge-orange">${escHtml(t("tou.tag_vf"))}</span>`
-          : `<span class="badge badge-ok">${escHtml(t("tou.tag_ps"))}</span>`;
-        const amt = isVf ? `<span style="color:var(--danger);">-$${escHtml(it.amount_ntd)}</span>` : `<span style="color:var(--ok);">+$${escHtml(it.amount_ntd)}</span>`;
-        return `<tr style="border-bottom:1px dashed var(--border);">
-          <td style="padding:7px 6px;">${tag}</td>
-          <td style="padding:7px 6px;white-space:nowrap;">${escHtml(it.start_str)} ~ ${escHtml((it.end_str || "").slice(6))}</td>
-          <td style="padding:7px 6px;">${escHtml(it.duration_min)} ${escHtml(t("tou.min_unit"))}</td>
-          <td style="padding:7px 6px;">${escHtml(it.kwh)}</td>
-          <td style="padding:7px 6px;">$${escHtml(it.avg_rate)}</td>
-          <td style="padding:7px 6px;font-weight:600;">${amt}</td>
-          <td style="padding:7px 6px;">${escHtml(it.soc_start)}% → ${escHtml(it.soc_end)}%</td>
-        </tr>`;
-      }).join("") : `<tr><td colspan="7" style="padding:10px;color:var(--muted);">${escHtml(t("tou.no_sessions"))}</td></tr>`;
+      _touAllSessions = j.sessions || [];
+      _touPage = 1;
+      renderTouSessionsPage();
     }
   } catch (e) {}
 }
