@@ -8,3 +8,4 @@ config.json
 AGENTS.md
 *.bak
 *.log
+backups/

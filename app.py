@@ -1,6 +1,9 @@
 import base64
+import csv
 import datetime
+import gzip
 import hmac
+import io
 import ipaddress
 import json
 import os
@@ -21,7 +24,7 @@ from functools import wraps
 
 import paho.mqtt.client as mqtt
 from flask import (
-    Flask, jsonify, redirect, render_template, request, session, url_for
+    Flask, jsonify, redirect, render_template, request, send_file, session, url_for
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -48,6 +51,7 @@ LOCAL_CONFIG = _load_local_config()
 BASE_DIR = (os.environ.get("SOLAR_BASE_DIR") or str(LOCAL_CONFIG.get("base_dir") or "")).strip() or _APP_DIR
 SITE_DOMAIN = (os.environ.get("SOLAR_SITE_DOMAIN") or str(LOCAL_CONFIG.get("site_domain") or "")).strip()
 DB_PATH = os.path.join(BASE_DIR, "solar_data.db")
+BACKUP_DIR = os.path.join(BASE_DIR, "backups")
 SECRET_FILE = os.path.join(BASE_DIR, ".secret_key")
 
 MQTT_HOST = (os.environ.get("SOLAR_MQTT_HOST") or str(LOCAL_CONFIG.get("mqtt_host") or "127.0.0.1")).strip()
@@ -320,6 +324,21 @@ DEFAULT_SETTINGS = {
     "ui_language": "auto",
     # 太陽能板有效總額定瓦數 (W)，預設 5×335W URE + 1×300W TSEC (2P3S 串接失配後約 1933W)
     "pv_array_rated_w": "1933",
+    # 系統總建置成本 (元，0 表示不計算回本進度)
+    "system_install_cost_ntd": "0",
+    # Home Assistant MQTT Auto-Discovery
+    "ha_discovery_enabled": "0",
+    "ha_discovery_prefix": "homeassistant",
+    "ha_state_topic": "solar_hijack/state",
+    # 太陽能餘電自動分流 (PV Surplus Diversion via local MQTT)
+    "surplus_enabled": "0",
+    "surplus_min_soc": "92",
+    "surplus_on_w": "400",
+    "surplus_off_w": "100",
+    "surplus_hold_sec": "180",
+    "surplus_mqtt_topic": "cmnd/solar_surplus/POWER",
+    "surplus_payload_on": "ON",
+    "surplus_payload_off": "OFF",
 }
 
 def get_db():
@@ -374,6 +393,37 @@ def init_db():
             message TEXT NOT NULL
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS daily_summary (
+            date TEXT PRIMARY KEY,
+            pv_kwh REAL NOT NULL DEFAULT 0,
+            saved_ntd REAL NOT NULL DEFAULT 0,
+            co2_kg REAL NOT NULL DEFAULT 0,
+            peak_pv_w REAL NOT NULL DEFAULT 0,
+            avg_soc REAL NOT NULL DEFAULT 0,
+            sample_count INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS param_presets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE NOT NULL,
+            params_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts INTEGER NOT NULL,
+            actor TEXT NOT NULL,
+            category TEXT NOT NULL,
+            detail TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'ok'
+        )
+    """)
     # 建立預設管理者帳號 (預設 admin / admin1234)
     cur.execute("SELECT COUNT(*) FROM users")
     if cur.fetchone()[0] == 0:
@@ -407,6 +457,20 @@ def save_settings(updates):
     conn.commit()
     conn.close()
 
+def add_audit_log(actor, category, detail, status="ok"):
+    try:
+        conn = get_db()
+        conn.execute(
+            "INSERT INTO audit_logs (ts, actor, category, detail, status) VALUES (?, ?, ?, ?, ?)",
+            (int(time.time()), str(actor)[:64], str(category)[:32], str(detail)[:500], str(status)[:16])
+        )
+        conn.execute("DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 2000)")
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
 def add_log(source, message):
     try:
         conn = get_db()
@@ -419,6 +483,17 @@ def add_log(source, message):
         conn.close()
     except Exception:
         pass
+    # 同步寫入審計日誌（依來源自動分類）
+    cat = "system"
+    if source in ("智慧供電", "削峰填谷", "自動排程"):
+        cat = "mode"
+    elif source == "餘電分流":
+        cat = "surplus"
+    elif source == "逆變器":
+        cat = "inverter"
+    elif "參數" in str(message):
+        cat = "params"
+    add_audit_log(source, cat, message)
 
 
 # ================= CSB HRL12390W (48V 100Ah) 容量推算（庫侖積分＋靜置電壓校準） =================
@@ -899,6 +974,10 @@ def on_mqtt_message(client, userdata, msg):
                 with state_lock:
                     latest_data.update(parsed)
                 store_telemetry(parsed)
+                try:
+                    publish_ha_state(parsed)
+                except Exception:
+                    pass
 
 def start_mqtt():
     global mqtt_client
@@ -973,11 +1052,24 @@ def evaluate_schedule(cfg, now_dt=None):
 
 def scheduler_loop():
     last_prune = 0
+    last_summary = 0
     while True:
         try:
             now_ts = time.time()
-            # 每小時清理超過 30 天的歷史資料
+            # 每 10 分鐘更新長期日彙總表（避免清理 30 天明細後遺失歷史統計）
+            if now_ts - last_summary > 600:
+                try:
+                    refresh_daily_summary(days=2)
+                    last_summary = now_ts
+                except Exception as e:
+                    print("Daily summary error:", e)
+
+            # 每小時清理超過 30 天的歷史資料（清理前先確保日彙總已寫入）
             if now_ts - last_prune > 3600:
+                try:
+                    refresh_daily_summary(days=31)
+                except Exception as e:
+                    print("Pre-prune summary error:", e)
                 cutoff = int(now_ts - 30 * 86400)
                 conn = get_db()
                 conn.execute("DELETE FROM telemetry WHERE ts < ?", (cutoff,))
@@ -1026,6 +1118,16 @@ def scheduler_loop():
                 check_and_push_alerts(cfg)
             except Exception as e:
                 print("Alert push error:", e)
+
+            try:
+                evaluate_pv_surplus(cfg)
+            except Exception as e:
+                print("PV surplus error:", e)
+
+            try:
+                maybe_run_daily_backup()
+            except Exception as e:
+                print("Auto backup error:", e)
         except Exception as e:
             print("Scheduler error:", e)
         time.sleep(20)
@@ -1987,6 +2089,7 @@ def api_status():
     return jsonify({
         "peak_shave": peak_shave_runtime,
         "smart_supply": smart_supply_runtime,
+        "surplus": surplus_runtime,
         "ok": True,
         "data": data,
         "alerts": alerts,
@@ -2147,12 +2250,20 @@ def api_settings():
                     return jsonify({"ok": False, "error": "SMTP Port 必須為 1~65535 的整數"}), 400
             if k == "ui_language" and val_str not in ALLOWED_UI_LANGS:
                 return jsonify({"ok": False, "error": "不支援的介面語系"}), 400
+            if k in ("ha_discovery_prefix", "ha_state_topic", "surplus_mqtt_topic") and val_str:
+                if not _is_safe_mqtt_topic(val_str):
+                    return jsonify({"ok": False, "error": f"MQTT 主題格式無效 ({k})，僅允許英數、_、-、/"}), 400
             updates[k] = val_str
     if updates:
         save_settings(updates)
         add_log(session.get("username", "admin"), "更新系統 / 排程設定")
+        new_cfg = get_all_settings()
         if any(k.startswith("smart_") for k in updates):
-            evaluate_smart_supply(get_all_settings())
+            evaluate_smart_supply(new_cfg)
+        if any(k.startswith("ha_") for k in updates) and new_cfg.get("ha_discovery_enabled") == "1":
+            publish_ha_discovery(new_cfg, force=True)
+        if any(k.startswith("surplus_") for k in updates):
+            evaluate_pv_surplus(new_cfg)
 
     if "user_email" in payload and payload["user_email"].strip():
         conn = get_db()
@@ -2720,8 +2831,817 @@ def api_widget():
     return jsonify(payload)
 
 
+# ================= 擴充功能：報表彙總、HA/餘電分流、參數設定檔、審計日誌、自動備份 =================
+CO2_KG_PER_KWH = 0.494  # 台灣台電電力排碳係數 (kg CO2e/kWh)
+_MQTT_TOPIC_RE = re.compile(r"^[A-Za-z0-9_/-]{1,80}$")
+_BACKUP_FILE_RE = re.compile(r"^solar_data_\d{8}_\d{6}\.db\.gz$")
+
+_ha_discovery_published = False
+_ha_last_state_ts = 0.0
+_summary_lock = threading.Lock()
+_backup_lock = threading.Lock()
+_last_auto_backup_date = ""
+
+surplus_runtime = {
+    "active": False,
+    "surplus_w": 0.0,
+    "text": "未啟用",
+    "last_switch": "",
+}
+_surplus_on_hits = 0
+_surplus_off_hits = 0
+_surplus_last_toggle_ts = 0.0
+
+
+def _is_safe_mqtt_topic(topic):
+    t = str(topic or "").strip()
+    if not t or t.startswith("/") or t.endswith("/") or "//" in t:
+        return False
+    return bool(_MQTT_TOPIC_RE.match(t))
+
+
+def _csv_safe_cell(val):
+    s = "" if val is None else str(val)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
+
+def refresh_daily_summary(days=31):
+    """將 telemetry 明細依本機日期彙總寫入永久 daily_summary 資料表。"""
+    with _summary_lock:
+        cfg = get_all_settings()
+        now_dt = datetime.datetime.now()
+        start_dt = (now_dt - datetime.timedelta(days=max(1, int(days)) - 1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        since_ts = int(start_dt.timestamp())
+        conn = get_db()
+        rows = conn.execute(
+            "SELECT ts, pv_power, battery_soc FROM telemetry WHERE ts >= ? ORDER BY ts ASC",
+            (since_ts,)
+        ).fetchall()
+
+        buckets = {}
+        prev_ts = None
+        prev_day = None
+        prev_pv = 0.0
+        for r in rows:
+            ts = int(r["ts"])
+            pv_w = max(0.0, float(r["pv_power"] or 0.0))
+            soc = float(r["battery_soc"] or 0.0)
+            day_str = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+            b = buckets.get(day_str)
+            if b is None:
+                b = {"pv_kwh": 0.0, "saved_ntd": 0.0, "peak_pv_w": 0.0, "soc_sum": 0.0, "cnt": 0}
+                buckets[day_str] = b
+            b["cnt"] += 1
+            b["soc_sum"] += soc
+            if pv_w > b["peak_pv_w"]:
+                b["peak_pv_w"] = pv_w
+            if prev_ts is not None and prev_day == day_str:
+                dt = ts - prev_ts
+                if 0 < dt <= 600:
+                    avg_w = (prev_pv + pv_w) * 0.5
+                    if avg_w > 5.0:
+                        dk = avg_w * (dt / 3600000.0)
+                        rate, _ = _get_tariff_rate_at(ts, cfg)
+                        b["pv_kwh"] += dk
+                        b["saved_ntd"] += dk * rate
+            prev_ts = ts
+            prev_day = day_str
+            prev_pv = pv_w
+
+        now_ts = int(time.time())
+        for day_str, b in buckets.items():
+            pv_kwh = round(b["pv_kwh"], 3)
+            saved_ntd = round(b["saved_ntd"], 2)
+            co2_kg = round(pv_kwh * CO2_KG_PER_KWH, 3)
+            avg_soc = round(b["soc_sum"] / b["cnt"], 1) if b["cnt"] > 0 else 0.0
+            conn.execute(
+                """
+                INSERT INTO daily_summary (date, pv_kwh, saved_ntd, co2_kg, peak_pv_w, avg_soc, sample_count, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(date) DO UPDATE SET
+                    pv_kwh=excluded.pv_kwh,
+                    saved_ntd=excluded.saved_ntd,
+                    co2_kg=excluded.co2_kg,
+                    peak_pv_w=excluded.peak_pv_w,
+                    avg_soc=excluded.avg_soc,
+                    sample_count=excluded.sample_count,
+                    updated_at=excluded.updated_at
+                """,
+                (day_str, pv_kwh, saved_ntd, co2_kg, round(b["peak_pv_w"], 1), avg_soc, b["cnt"], now_ts)
+            )
+        conn.commit()
+        conn.close()
+
+
+@app.route("/api/reports/summary")
+@login_required
+def api_reports_summary():
+    mode = (request.args.get("mode") or "daily").strip().lower()
+    if mode not in ("daily", "monthly", "yearly"):
+        mode = "daily"
+    try:
+        refresh_daily_summary(days=2)
+    except Exception:
+        pass
+
+    cfg = get_all_settings()
+    try:
+        install_cost = max(0.0, float(cfg.get("system_install_cost_ntd", "0") or 0.0))
+    except ValueError:
+        install_cost = 0.0
+
+    conn = get_db()
+    all_row = conn.execute(
+        "SELECT COALESCE(SUM(pv_kwh), 0) AS pv, COALESCE(SUM(saved_ntd), 0) AS saved, "
+        "COALESCE(SUM(co2_kg), 0) AS co2, COUNT(*) AS days FROM daily_summary"
+    ).fetchone()
+
+    if mode == "daily":
+        rows = conn.execute(
+            "SELECT date AS label, pv_kwh, saved_ntd, co2_kg, peak_pv_w, avg_soc "
+            "FROM daily_summary ORDER BY date DESC LIMIT 30"
+        ).fetchall()
+        rows = list(reversed(rows))
+    elif mode == "monthly":
+        rows = conn.execute(
+            "SELECT substr(date, 1, 7) AS label, ROUND(SUM(pv_kwh), 2) AS pv_kwh, "
+            "ROUND(SUM(saved_ntd), 1) AS saved_ntd, ROUND(SUM(co2_kg), 2) AS co2_kg, "
+            "ROUND(MAX(peak_pv_w), 1) AS peak_pv_w, ROUND(AVG(avg_soc), 1) AS avg_soc "
+            "FROM daily_summary GROUP BY substr(date, 1, 7) ORDER BY label DESC LIMIT 12"
+        ).fetchall()
+        rows = list(reversed(rows))
+    else:
+        rows = conn.execute(
+            "SELECT substr(date, 1, 4) AS label, ROUND(SUM(pv_kwh), 2) AS pv_kwh, "
+            "ROUND(SUM(saved_ntd), 1) AS saved_ntd, ROUND(SUM(co2_kg), 2) AS co2_kg, "
+            "ROUND(MAX(peak_pv_w), 1) AS peak_pv_w, ROUND(AVG(avg_soc), 1) AS avg_soc "
+            "FROM daily_summary GROUP BY substr(date, 1, 4) ORDER BY label ASC"
+        ).fetchall()
+    conn.close()
+
+    items = [dict(r) for r in rows]
+    period_pv = round(sum(float(x["pv_kwh"] or 0) for x in items), 2)
+    period_saved = round(sum(float(x["saved_ntd"] or 0) for x in items), 1)
+    period_co2 = round(sum(float(x["co2_kg"] or 0) for x in items), 2)
+    all_pv = round(float(all_row["pv"] or 0), 2)
+    all_saved = round(float(all_row["saved"] or 0), 1)
+    all_co2 = round(float(all_row["co2"] or 0), 2)
+    payback_pct = round(min(100.0, (all_saved / install_cost) * 100.0), 2) if install_cost > 0 else None
+
+    return jsonify({
+        "ok": True,
+        "mode": mode,
+        "items": items,
+        "totals": {
+            "period_pv_kwh": period_pv,
+            "period_saved_ntd": period_saved,
+            "period_co2_kg": period_co2,
+            "all_time_pv_kwh": all_pv,
+            "all_time_saved_ntd": all_saved,
+            "all_time_co2_kg": all_co2,
+            "recorded_days": int(all_row["days"] or 0),
+            "system_install_cost_ntd": install_cost,
+            "payback_pct": payback_pct,
+        },
+    })
+
+
+@app.route("/api/reports/export.csv")
+@login_required
+def api_reports_export_csv():
+    exp_type = (request.args.get("type") or "daily").strip().lower()
+    user = session.get("username", "admin")
+    buf = io.StringIO()
+    buf.write("\ufeff")  # UTF-8 BOM for Excel
+    writer = csv.writer(buf)
+    conn = get_db()
+
+    if exp_type == "telemetry":
+        try:
+            days = max(1, min(30, int(request.args.get("days", "7"))))
+        except ValueError:
+            days = 7
+        since_ts = int(time.time()) - days * 86400
+        rows = conn.execute(
+            "SELECT ts, pv_voltage, pv_current, pv_power, battery_voltage, battery_soc, usable_kwh, "
+            "grid_voltage, output_voltage, inv_charge_current, ctrl_charge_current, load_percent, "
+            "est_output_w, inv_temp, ctrl_temp FROM telemetry WHERE ts >= ? ORDER BY ts ASC",
+            (since_ts,)
+        ).fetchall()
+        writer.writerow([
+            "Time", "PV_V", "PV_A", "PV_W", "Batt_V", "Batt_SOC_%", "Usable_kWh",
+            "Grid_V", "Out_V", "Grid_Input_A", "Solar_Chg_A", "Load_%", "Est_Output_W",
+            "Inv_Temp_C", "Ctrl_Temp_C"
+        ])
+        for r in rows:
+            t_str = datetime.datetime.fromtimestamp(int(r["ts"])).strftime("%Y-%m-%d %H:%M:%S")
+            writer.writerow([
+                _csv_safe_cell(t_str), r["pv_voltage"], r["pv_current"], r["pv_power"],
+                r["battery_voltage"], r["battery_soc"], r["usable_kwh"], r["grid_voltage"],
+                r["output_voltage"], r["inv_charge_current"], r["ctrl_charge_current"],
+                r["load_percent"], r["est_output_w"], r["inv_temp"], r["ctrl_temp"]
+            ])
+        fname = f"solar_telemetry_{days}d_{datetime.datetime.now().strftime('%Y%m%d')}.csv"
+    else:
+        try:
+            refresh_daily_summary(days=2)
+        except Exception:
+            pass
+        rows = conn.execute(
+            "SELECT date, pv_kwh, saved_ntd, co2_kg, peak_pv_w, avg_soc, sample_count "
+            "FROM daily_summary ORDER BY date DESC"
+        ).fetchall()
+        writer.writerow(["Date", "PV_kWh", "Saved_NTD", "CO2_Reduced_kg", "Peak_PV_W", "Avg_SOC_%", "Samples"])
+        for r in rows:
+            writer.writerow([
+                _csv_safe_cell(r["date"]), r["pv_kwh"], r["saved_ntd"], r["co2_kg"],
+                r["peak_pv_w"], r["avg_soc"], r["sample_count"]
+            ])
+        fname = f"solar_daily_report_{datetime.datetime.now().strftime('%Y%m%d')}.csv"
+
+    conn.close()
+    add_audit_log(user, "system", f"匯出 CSV 報表 ({fname})")
+    resp = app.response_class(buf.getvalue(), mimetype="text/csv; charset=utf-8")
+    resp.headers["Content-Disposition"] = f'attachment; filename="{fname}"'
+    return resp
+
+
+# -------- Home Assistant MQTT Auto-Discovery --------
+HA_SENSORS = [
+    ("pv_power", "Solar PV Power", "W", "power", "measurement", "mdi:solar-power"),
+    ("today_pv_kwh", "Solar Today Energy", "kWh", "energy", "total_increasing", "mdi:solar-power-variant"),
+    ("est_potential_pv_wh", "Solar Potential Power", "W", "power", "measurement", "mdi:weather-sunny"),
+    ("pv_voltage", "Solar PV Voltage", "V", "voltage", "measurement", "mdi:flash"),
+    ("pv_current", "Solar PV Current", "A", "current", "measurement", "mdi:current-dc"),
+    ("battery_soc", "Battery SOC", "%", "battery", "measurement", "mdi:battery"),
+    ("battery_voltage", "Battery Voltage", "V", "voltage", "measurement", "mdi:battery-charging"),
+    ("usable_kwh", "Battery Usable Energy", "kWh", "energy_storage", "measurement", "mdi:battery-high"),
+    ("est_output_w", "Home Load Power", "W", "power", "measurement", "mdi:home-lightning-bolt"),
+    ("load_percent", "Inverter Load", "%", None, "measurement", "mdi:gauge"),
+    ("grid_voltage", "AC Grid Voltage", "V", "voltage", "measurement", "mdi:transmission-tower"),
+    ("inv_charge_current", "AC Grid Input Current", "A", "current", "measurement", "mdi:current-ac"),
+    ("ctrl_charge_current", "Solar Charge Current", "A", "current", "measurement", "mdi:solar-panel"),
+    ("mppt_eff", "MPPT Efficiency", "%", None, "measurement", "mdi:chart-line"),
+    ("inv_temp", "Inverter Temperature", "°C", "temperature", "measurement", "mdi:thermometer"),
+    ("ctrl_temp", "Controller Temperature", "°C", "temperature", "measurement", "mdi:thermometer"),
+    ("work_mode", "Work Mode", None, None, None, "mdi:cog"),
+]
+
+
+def publish_ha_discovery(cfg=None, force=False):
+    global _ha_discovery_published
+    if cfg is None:
+        cfg = get_all_settings()
+    if cfg.get("ha_discovery_enabled", "0") != "1":
+        return False
+    if mqtt_client is None:
+        return False
+    if _ha_discovery_published and not force:
+        return True
+    prefix = (cfg.get("ha_discovery_prefix") or "homeassistant").strip()
+    state_topic = (cfg.get("ha_state_topic") or "solar_hijack/state").strip()
+    if not _is_safe_mqtt_topic(prefix) or not _is_safe_mqtt_topic(state_topic):
+        return False
+    avail_topic = state_topic.rsplit("/", 1)[0] + "/availability" if "/" in state_topic else "solar_hijack/availability"
+    device_info = {
+        "identifiers": ["solar_station_hijack"],
+        "name": "Solar Station (GPLX6.3K)",
+        "manufacturer": "GPLX / RWB1",
+        "model": "GPLX6.3K Local Monitor",
+    }
+    for key, name, unit, dev_cls, state_cls, icon in HA_SENSORS:
+        disc_topic = f"{prefix}/sensor/solar_hijack_{key}/config"
+        payload = {
+            "name": name,
+            "unique_id": f"solar_hijack_{key}",
+            "state_topic": state_topic,
+            "availability_topic": avail_topic,
+            "value_template": "{{ value_json." + key + " }}",
+            "icon": icon,
+            "device": device_info,
+        }
+        if unit:
+            payload["unit_of_measurement"] = unit
+        if dev_cls:
+            payload["device_class"] = dev_cls
+        if state_cls:
+            payload["state_class"] = state_cls
+        mqtt_client.publish(disc_topic, json.dumps(payload, ensure_ascii=False), qos=1, retain=True)
+    mqtt_client.publish(avail_topic, "online", qos=1, retain=True)
+    _ha_discovery_published = True
+    return True
+
+
+def publish_ha_state(data=None, cfg=None):
+    global _ha_last_state_ts
+    now_ts = time.time()
+    if now_ts - _ha_last_state_ts < 5.0:
+        return
+    if cfg is None:
+        cfg = get_all_settings()
+    if cfg.get("ha_discovery_enabled", "0") != "1" or mqtt_client is None:
+        return
+    if not _ha_discovery_published:
+        publish_ha_discovery(cfg, force=False)
+    state_topic = (cfg.get("ha_state_topic") or "solar_hijack/state").strip()
+    if not _is_safe_mqtt_topic(state_topic):
+        return
+    if data is None:
+        with state_lock:
+            data = dict(latest_data)
+    today_kwh, est_wh, mppt_eff = compute_today_pv_and_potential(data, cfg)
+    state_payload = {
+        "pv_power": data.get("pv_power", 0),
+        "today_pv_kwh": today_kwh,
+        "est_potential_pv_wh": est_wh,
+        "pv_voltage": data.get("pv_voltage", 0),
+        "pv_current": data.get("pv_current", 0),
+        "battery_soc": data.get("battery_soc", 0),
+        "battery_voltage": data.get("battery_voltage", 0),
+        "usable_kwh": data.get("usable_kwh", 0),
+        "est_output_w": data.get("est_output_w", 0),
+        "load_percent": data.get("load_percent", 0),
+        "grid_voltage": data.get("grid_voltage", 0),
+        "inv_charge_current": data.get("inv_charge_current", 0),
+        "ctrl_charge_current": data.get("ctrl_charge_current", 0),
+        "mppt_eff": mppt_eff,
+        "inv_temp": data.get("inv_temp", 0),
+        "ctrl_temp": data.get("ctrl_temp", 0),
+        "work_mode": data.get("work_mode", ""),
+    }
+    mqtt_client.publish(state_topic, json.dumps(state_payload, ensure_ascii=False), qos=0, retain=False)
+    _ha_last_state_ts = now_ts
+
+
+@app.route("/api/ha/publish", methods=["POST"])
+@login_required
+def api_ha_publish():
+    cfg = get_all_settings()
+    if cfg.get("ha_discovery_enabled", "0") != "1":
+        return jsonify({"ok": False, "error": "請先啟用 Home Assistant MQTT 自動探索並儲存設定"}), 400
+    ok = publish_ha_discovery(cfg, force=True)
+    if ok:
+        global _ha_last_state_ts
+        _ha_last_state_ts = 0.0
+        publish_ha_state(cfg=cfg)
+        add_audit_log(session.get("username", "admin"), "system", "手動發布 Home Assistant MQTT 探索封包")
+        return jsonify({"ok": True, "message": "已成功發布 Home Assistant 探索設定與即時狀態"})
+    return jsonify({"ok": False, "error": "MQTT 尚未連線或主題格式不正確"}), 500
+
+
+# -------- 太陽能餘電自動分流 (PV Surplus Diversion) --------
+def _publish_surplus_mqtt(cfg, turn_on, actor="餘電分流", reason=""):
+    topic = (cfg.get("surplus_mqtt_topic") or "").strip()
+    if not _is_safe_mqtt_topic(topic) or mqtt_client is None:
+        return False
+    payload = (cfg.get("surplus_payload_on") or "ON") if turn_on else (cfg.get("surplus_payload_off") or "OFF")
+    mqtt_client.publish(topic, payload, qos=1, retain=False)
+    state_word = "開啟 (ON)" if turn_on else "關閉 (OFF)"
+    add_log(actor, f"餘電分流 {state_word} → {topic} ({payload}){('｜' + reason) if reason else ''}")
+    return True
+
+
+def evaluate_pv_surplus(cfg):
+    global surplus_runtime, _surplus_on_hits, _surplus_off_hits, _surplus_last_toggle_ts
+    if cfg.get("surplus_enabled", "0") != "1":
+        _surplus_on_hits = 0
+        _surplus_off_hits = 0
+        surplus_runtime = {
+            "active": False,
+            "surplus_w": 0.0,
+            "text": "未啟用",
+            "last_switch": surplus_runtime.get("last_switch", ""),
+        }
+        return
+
+    with state_lock:
+        data = dict(latest_data)
+    now_ts = time.time()
+    is_online = data.get("timestamp", 0) > 0 and (now_ts - data.get("timestamp", 0)) < 300
+    _, est_wh, _ = compute_today_pv_and_potential(data, cfg)
+    pv_w = float(data.get("pv_power", 0) or 0)
+    pv_v = float(data.get("pv_voltage", 0) or 0)
+    soc = float(data.get("battery_soc", 0) or 0)
+    surplus_w = round(max(0.0, float(est_wh) - pv_w), 0)
+
+    try:
+        min_soc = float(cfg.get("surplus_min_soc", "92"))
+    except ValueError:
+        min_soc = 92.0
+    try:
+        on_w = float(cfg.get("surplus_on_w", "400"))
+    except ValueError:
+        on_w = 400.0
+    try:
+        off_w = float(cfg.get("surplus_off_w", "100"))
+    except ValueError:
+        off_w = 100.0
+    try:
+        hold_sec = max(30, int(float(cfg.get("surplus_hold_sec", "180"))))
+    except ValueError:
+        hold_sec = 180
+
+    active = bool(surplus_runtime.get("active", False))
+    since_toggle = now_ts - _surplus_last_toggle_ts
+
+    if not active:
+        if is_online and pv_v >= 60.0 and soc >= min_soc and surplus_w >= on_w:
+            _surplus_on_hits += 1
+            if _surplus_on_hits >= 2 and since_toggle >= hold_sec:
+                if _publish_surplus_mqtt(cfg, True, reason=f"餘電 {surplus_w:.0f}W ≥ {on_w:.0f}W, SOC {soc:.0f}%"):
+                    active = True
+                    _surplus_last_toggle_ts = now_ts
+                    _surplus_on_hits = 0
+                    surplus_runtime["last_switch"] = datetime.datetime.now().strftime("%H:%M:%S")
+        else:
+            _surplus_on_hits = 0
+    else:
+        urgent_off = (not is_online) or (pv_v < 45.0) or (soc <= min_soc - 5.0)
+        low_surplus = surplus_w <= off_w
+        if urgent_off:
+            if _publish_surplus_mqtt(cfg, False, reason=f"安全關閉 (SOC {soc:.0f}%, PV {pv_v:.0f}V)"):
+                active = False
+                _surplus_last_toggle_ts = now_ts
+                _surplus_off_hits = 0
+                surplus_runtime["last_switch"] = datetime.datetime.now().strftime("%H:%M:%S")
+        elif low_surplus:
+            _surplus_off_hits += 1
+            if _surplus_off_hits >= 2 and since_toggle >= hold_sec:
+                if _publish_surplus_mqtt(cfg, False, reason=f"餘電降至 {surplus_w:.0f}W ≤ {off_w:.0f}W"):
+                    active = False
+                    _surplus_last_toggle_ts = now_ts
+                    _surplus_off_hits = 0
+                    surplus_runtime["last_switch"] = datetime.datetime.now().strftime("%H:%M:%S")
+        else:
+            _surplus_off_hits = 0
+
+    status_txt = (
+        f"餘電分流運作中 ON（估計餘電 {surplus_w:.0f}W｜SOC {soc:.0f}%）"
+        if active
+        else f"待機監測中 OFF（估計餘電 {surplus_w:.0f}W / 門檻 ≥{on_w:.0f}W 且 SOC≥{min_soc:.0f}%）"
+    )
+    surplus_runtime = {
+        "active": active,
+        "surplus_w": surplus_w,
+        "text": status_txt,
+        "last_switch": surplus_runtime.get("last_switch", ""),
+    }
+
+
+@app.route("/api/surplus/test", methods=["POST"])
+@login_required
+def api_surplus_test():
+    payload = request.get_json(silent=True) or {}
+    turn_on = str(payload.get("state", "on")).lower() in ("on", "1", "true")
+    cfg = get_all_settings()
+    topic = (cfg.get("surplus_mqtt_topic") or "").strip()
+    if not _is_safe_mqtt_topic(topic):
+        return jsonify({"ok": False, "error": "餘電分流 MQTT 主題無效，請先設定並儲存"}), 400
+    user = session.get("username", "admin")
+    ok = _publish_surplus_mqtt(cfg, turn_on, actor=user, reason="手動測試觸發")
+    if ok:
+        return jsonify({"ok": True, "message": f"已送出測試指令 ({'ON' if turn_on else 'OFF'}) 至 {topic}"})
+    return jsonify({"ok": False, "error": "MQTT 尚未連線"}), 500
+
+
+# -------- 逆變器參數情境設定檔 (Presets) --------
+@app.route("/api/param_presets", methods=["GET", "POST"])
+@login_required
+def api_param_presets():
+    if request.method == "GET":
+        conn = get_db()
+        rows = conn.execute(
+            "SELECT id, name, params_json, created_at, updated_at FROM param_presets ORDER BY updated_at DESC"
+        ).fetchall()
+        conn.close()
+        presets = []
+        for r in rows:
+            try:
+                p = json.loads(r["params_json"])
+            except Exception:
+                p = {}
+            presets.append({
+                "id": r["id"],
+                "name": r["name"],
+                "params": p,
+                "updated_at": datetime.datetime.fromtimestamp(int(r["updated_at"])).strftime("%Y-%m-%d %H:%M"),
+            })
+        return jsonify({"ok": True, "presets": presets})
+
+    payload = request.get_json(silent=True) or {}
+    name = str(payload.get("name") or "").strip()
+    if not name or len(name) > 40:
+        return jsonify({"ok": False, "error": "設定檔名稱不可為空且須在 40 字內"}), 400
+    raw_params = payload.get("params")
+    if not isinstance(raw_params, dict) or not raw_params:
+        raw_params = get_inverter_params()
+    clean_params = {k: str(v).strip() for k, v in raw_params.items() if k in DEFAULT_INVERTER_PARAMS}
+    if not clean_params:
+        return jsonify({"ok": False, "error": "無有效參數可儲存"}), 400
+
+    now_ts = int(time.time())
+    conn = get_db()
+    cnt = conn.execute("SELECT COUNT(*) FROM param_presets").fetchone()[0]
+    exists = conn.execute("SELECT id FROM param_presets WHERE name = ?", (name,)).fetchone()
+    if not exists and cnt >= 20:
+        conn.close()
+        return jsonify({"ok": False, "error": "最多可儲存 20 組情境設定檔，請先刪除舊項目"}), 400
+    conn.execute(
+        """
+        INSERT INTO param_presets (name, params_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(name) DO UPDATE SET params_json=excluded.params_json, updated_at=excluded.updated_at
+        """,
+        (name, json.dumps(clean_params, ensure_ascii=False), now_ts, now_ts)
+    )
+    conn.commit()
+    conn.close()
+    add_audit_log(session.get("username", "admin"), "params", f"儲存逆變器情境設定檔「{name}」({len(clean_params)} 項參數)")
+    return jsonify({"ok": True, "message": f"已儲存設定檔「{name}」"})
+
+
+@app.route("/api/param_presets/<int:pid>", methods=["DELETE"])
+@login_required
+def api_param_preset_delete(pid):
+    conn = get_db()
+    row = conn.execute("SELECT name FROM param_presets WHERE id = ?", (pid,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify({"ok": False, "error": "找不到指定設定檔"}), 404
+    conn.execute("DELETE FROM param_presets WHERE id = ?", (pid,))
+    conn.commit()
+    conn.close()
+    add_audit_log(session.get("username", "admin"), "params", f"刪除逆變器情境設定檔「{row['name']}」")
+    return jsonify({"ok": True, "message": f"已刪除設定檔「{row['name']}」"})
+
+
+@app.route("/api/param_presets/<int:pid>/apply", methods=["POST"])
+@login_required
+def api_param_preset_apply(pid):
+    conn = get_db()
+    row = conn.execute("SELECT name, params_json FROM param_presets WHERE id = ?", (pid,)).fetchone()
+    conn.close()
+    if not row:
+        return jsonify({"ok": False, "error": "找不到指定設定檔"}), 404
+    try:
+        preset_params = json.loads(row["params_json"])
+    except Exception:
+        return jsonify({"ok": False, "error": "設定檔格式損毀"}), 400
+
+    user = session.get("username", "admin")
+    cur_params = get_inverter_params()
+    target_changes = {}
+    for k, v in preset_params.items():
+        # 安全保護：套用設定檔時永遠略過 [20] 波特率以免中斷通訊
+        if k == "baud_rate":
+            continue
+        if k in DEFAULT_INVERTER_PARAMS:
+            val_str = str(v).strip()
+            if cur_params.get(k) != val_str:
+                target_changes[k] = val_str
+
+    if not target_changes:
+        return jsonify({"ok": True, "message": f"機器目前參數與「{row['name']}」完全一致，無需寫入", "params": cur_params})
+
+    global _rpc_batch_active
+    dispatched, failed, errors = [], [], []
+    confirmed_db_updates = {}
+    _rpc_batch_active = True
+    try:
+        for k, val_str in target_changes.items():
+            if k in CSIPAM_PARAM_SPECS:
+                ci_b64, desc = encode_csipam_param(k, val_str)
+                if ci_b64:
+                    ok_ack = send_rpc_command(
+                        ci_b64, source=user, desc=f"套用設定檔「{row['name']}」：{desc}",
+                        wait_ack=True, max_retries=3, ack_timeout=3.5
+                    )
+                    if ok_ack:
+                        dispatched.append(desc)
+                        confirmed_db_updates[k] = val_str
+                    else:
+                        failed.append(desc)
+                elif desc:
+                    errors.append(desc)
+    finally:
+        _rpc_batch_active = False
+
+    if confirmed_db_updates:
+        exp_ts = time.time() + 25.0
+        with _pending_param_lock:
+            for k, val_str in confirmed_db_updates.items():
+                _pending_param_writes[k] = (val_str, exp_ts)
+        conn = get_db()
+        for k, val_str in confirmed_db_updates.items():
+            conn.execute("INSERT OR REPLACE INTO inverter_params (key, value) VALUES (?, ?)", (k, val_str))
+        conn.commit()
+        conn.close()
+        time.sleep(1.5)
+        request_immediate_poll()
+
+    if failed or errors:
+        err_parts = errors + ([f"寫入未確認：{'、'.join(failed)}"] if failed else [])
+        add_audit_log(user, "params", f"套用設定檔「{row['name']}」部分失敗：{'；'.join(err_parts)}", status="warn")
+        return jsonify({"ok": False, "error": "；".join(err_parts), "params": get_inverter_params()}), 502
+
+    add_audit_log(user, "params", f"成功套用設定檔「{row['name']}」（共寫入 {len(dispatched)} 項變更）")
+    return jsonify({
+        "ok": True,
+        "message": f"✅ 已套用「{row['name']}」（寫入 {len(dispatched)} 項變更：{'、'.join(dispatched[:6])}）",
+        "params": get_inverter_params()
+    })
+
+
+@app.route("/api/param_presets/import", methods=["POST"])
+@login_required
+def api_param_presets_import():
+    payload = request.get_json(silent=True) or {}
+    items = payload.get("presets")
+    if not isinstance(items, list) or not items:
+        return jsonify({"ok": False, "error": "匯入格式無效，須包含 presets 陣列"}), 400
+    now_ts = int(time.time())
+    imported = 0
+    conn = get_db()
+    for item in items[:20]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()[:40]
+        params = item.get("params")
+        if not name or not isinstance(params, dict):
+            continue
+        clean_p = {k: str(v).strip() for k, v in params.items() if k in DEFAULT_INVERTER_PARAMS and k != "baud_rate"}
+        if not clean_p:
+            continue
+        conn.execute(
+            """
+            INSERT INTO param_presets (name, params_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET params_json=excluded.params_json, updated_at=excluded.updated_at
+            """,
+            (name, json.dumps(clean_p, ensure_ascii=False), now_ts, now_ts)
+        )
+        imported += 1
+    conn.commit()
+    conn.close()
+    add_audit_log(session.get("username", "admin"), "params", f"匯入 {imported} 組逆變器情境設定檔")
+    return jsonify({"ok": True, "message": f"已匯入 {imported} 組設定檔"})
+
+
+# -------- 系統操作與切換審計日誌 (Audit Log) --------
+@app.route("/api/audit_logs")
+@login_required
+def api_audit_logs():
+    cat = (request.args.get("category") or "").strip()
+    try:
+        limit = max(10, min(200, int(request.args.get("limit", "60"))))
+    except ValueError:
+        limit = 60
+    conn = get_db()
+    if cat and cat in ("mode", "params", "surplus", "inverter", "system"):
+        rows = conn.execute(
+            "SELECT id, ts, actor, category, detail, status FROM audit_logs WHERE category = ? ORDER BY id DESC LIMIT ?",
+            (cat, limit)
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT id, ts, actor, category, detail, status FROM audit_logs ORDER BY id DESC LIMIT ?",
+            (limit,)
+        ).fetchall()
+    conn.close()
+    items = []
+    for r in rows:
+        items.append({
+            "id": r["id"],
+            "time_str": datetime.datetime.fromtimestamp(int(r["ts"])).strftime("%m-%d %H:%M:%S"),
+            "actor": r["actor"],
+            "category": r["category"],
+            "detail": r["detail"],
+            "status": r["status"],
+        })
+    return jsonify({"ok": True, "logs": items})
+
+
+# -------- 資料庫自動定時備份與下載 --------
+def create_db_backup(actor="系統排程"):
+    with _backup_lock:
+        os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(BACKUP_DIR, 0o700)
+        except OSError:
+            pass
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        tmp_db = os.path.join(BACKUP_DIR, f".tmp_{stamp}.db")
+        out_gz = os.path.join(BACKUP_DIR, f"solar_data_{stamp}.db.gz")
+        src_conn = sqlite3.connect(DB_PATH, timeout=20)
+        dst_conn = sqlite3.connect(tmp_db)
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+            src_conn.close()
+        with open(tmp_db, "rb") as f_in, gzip.open(out_gz, "wb", compresslevel=6) as f_out:
+            while True:
+                chunk = f_in.read(65536)
+                if not chunk:
+                    break
+                f_out.write(chunk)
+        try:
+            os.remove(tmp_db)
+        except OSError:
+            pass
+        try:
+            os.chmod(out_gz, 0o600)
+        except OSError:
+            pass
+
+        # 僅保留最近 7 份備份檔
+        files = sorted(
+            [f for f in os.listdir(BACKUP_DIR) if _BACKUP_FILE_RE.match(f)],
+            reverse=True
+        )
+        for old_f in files[7:]:
+            try:
+                os.remove(os.path.join(BACKUP_DIR, old_f))
+            except OSError:
+                pass
+
+        size_kb = round(os.path.getsize(out_gz) / 1024.0, 1)
+        fname = os.path.basename(out_gz)
+        add_audit_log(actor, "system", f"建立資料庫備份 {fname} ({size_kb} KB)")
+        return fname, size_kb
+
+
+def maybe_run_daily_backup():
+    global _last_auto_backup_date
+    now_dt = datetime.datetime.now()
+    today_s = now_dt.strftime("%Y-%m-%d")
+    if _last_auto_backup_date == today_s:
+        return
+    if now_dt.hour < 3 or (now_dt.hour == 3 and now_dt.minute < 30):
+        return
+    today_prefix = f"solar_data_{now_dt.strftime('%Y%m%d')}_"
+    if os.path.isdir(BACKUP_DIR):
+        for f in os.listdir(BACKUP_DIR):
+            if f.startswith(today_prefix) and _BACKUP_FILE_RE.match(f):
+                _last_auto_backup_date = today_s
+                return
+    create_db_backup(actor="自動備份")
+    _last_auto_backup_date = today_s
+
+
+@app.route("/api/backups")
+@login_required
+def api_backups_list():
+    items = []
+    if os.path.isdir(BACKUP_DIR):
+        files = sorted(
+            [f for f in os.listdir(BACKUP_DIR) if _BACKUP_FILE_RE.match(f)],
+            reverse=True
+        )
+        for f in files:
+            p = os.path.join(BACKUP_DIR, f)
+            st = os.stat(p)
+            items.append({
+                "filename": f,
+                "size_kb": round(st.st_size / 1024.0, 1),
+                "mtime": datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+            })
+    return jsonify({"ok": True, "backups": items})
+
+
+@app.route("/api/backups/create", methods=["POST"])
+@login_required
+def api_backups_create():
+    user = session.get("username", "admin")
+    try:
+        fname, size_kb = create_db_backup(actor=user)
+        return jsonify({"ok": True, "filename": fname, "size_kb": size_kb, "message": f"備份成功：{fname} ({size_kb} KB)"})
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"備份失敗：{e}"}), 500
+
+
+@app.route("/api/backups/download/<filename>")
+@login_required
+def api_backups_download(filename):
+    if not _BACKUP_FILE_RE.match(filename or ""):
+        return jsonify({"ok": False, "error": "無效的備份檔名"}), 400
+    full_path = os.path.join(BACKUP_DIR, filename)
+    if not os.path.isfile(full_path):
+        return jsonify({"ok": False, "error": "備份檔不存在"}), 404
+    add_audit_log(session.get("username", "admin"), "system", f"下載資料庫備份 {filename}")
+    return send_file(full_path, as_attachment=True, download_name=filename, mimetype="application/gzip")
+
+
 if __name__ == "__main__":
     init_db()
+    try:
+        refresh_daily_summary(days=31)
+    except Exception as e:
+        print("Initial daily summary error:", e)
     start_mqtt()
     threading.Thread(target=scheduler_loop, daemon=True).start()
     app.run(host=WEB_HOST, port=WEB_PORT, threaded=True)

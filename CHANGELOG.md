@@ -7,6 +7,14 @@ All notable changes to **Solar_Station_Hi_Jack** are documented in this file.
 ## [2026-12-09] — 參數寫入 ACK 重試修復、今日／預估發電量、真實 MPPT 效率與 RWB1 教學
 
 ### ✨ 新增功能 (Added)
+- **發電統計與省電效益報表（日／月／年）與 CSV 匯出**：新增永久 `daily_summary` 彙總表（不受 30 天明細清理影響），提供近 30 日／近 12 月／歷年發電長條圖、預估省下電費、台電係數減碳量（`0.494 kg CO₂/kWh`）、系統建置回本進度，並支援 UTF-8 BOM CSV 匯出（含公式注入防護）。
+- **智慧家庭整合（Home Assistant MQTT 自動探索 + 太陽能餘電自動分流）**：
+  - 內建 Home Assistant MQTT Auto-Discovery（發布 17 項即時感測器與上線狀態至本機 Mosquitto）。
+  - 新增「太陽能餘電自動分流（PV Surplus Diversion）」，當電池達標且預估餘電超過門檻時，自動透過本機 MQTT 觸發智慧插座（相容 Tasmota / ESPHome / Shelly / Zigbee2MQTT），並內建防抖冷卻與低電安全關閉。
+- **逆變器參數「情境設定檔（Presets）」**：可將目前參數另存為多組命名模板（最多 20 組），支援一鍵比對差異並透過 ACK 驗證批次寫入逆變器（自動保護略過 `[20]` 波特率），以及 JSON 匯出／匯入。
+- **系統操作審計日誌（Audit Log）與資料庫自動備份**：
+  - 新增分類篩選式審計日誌（保留最近 2000 筆模式切換、參數寫入、餘電分流與系統運維紀錄）。
+  - 每日凌晨 03:30 自動使用 SQLite 線上備份並 gzip 壓縮至 `backups/`（`chmod 600`，保留近 7 份），支援網頁一鍵立即備份與安全下載。
 - **儀表板新增「今日發電量 (`kWh`)」與「預估可發電量 (`Wh`)」**：積分計算今日太陽能總發電度數，並結合太陽能陣列有效額定瓦數、太陽高度角與 MPPT 電壓（區分 `Vmp` 全力追點與 `Voc` 限發浮升）推估當下全力可發電量。
 - **獨立「☀️ 系統硬體參數（太陽能陣列規格）」設定卡片**：可自訂太陽能板有效總額定瓦數（W），供 MPPT 潛力與效率模型使用（支援 5 國語系）。
 - **四色光電 RWB1 採集器設定與區網 DNS 劫持教學**：於 [README.md](README.md) 與 [README.en.md](README.en.md) 補齊硬體配網、Mosquitto 2.x 區網綁定、AdGuard Home / Pi-hole / OpenWrt dnsmasq DNS 覆寫與 `mosquitto_sub` 驗證步驟。

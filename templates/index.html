@@ -451,6 +451,40 @@ body.light-mode #peakShavePanel input[type="time"],
       <div class="chip-wrap" id="metricChips"></div>
       <div class="chart-box"><canvas id="histChart"></canvas></div>
     </div>
+
+    <!-- 發電統計與效益報表（日／月／年 + CSV 匯出） -->
+    <div class="panel" id="reportsPanel" style="margin-top:16px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+        <div>
+          <h3 style="margin:0;" data-i18n="rep.title">📊 發電統計與省電效益報表（日／月／年）</h3>
+          <div style="font-size:0.83rem;color:var(--muted);margin-top:3px;" data-i18n="rep.desc">永久保留每日發電量、省下電費與減碳彙總（不受 30 天明細清理影響）。</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <button type="button" class="btn-primary" id="repBtnDaily" onclick="loadReports('daily')" data-i18n="rep.daily">近 30 日</button>
+          <button type="button" id="repBtnMonthly" onclick="loadReports('monthly')" data-i18n="rep.monthly">近 12 月</button>
+          <button type="button" id="repBtnYearly" onclick="loadReports('yearly')" data-i18n="rep.yearly">歷年</button>
+          <a class="btn-ok" href="/api/reports/export.csv?type=daily" style="text-decoration:none;padding:7px 11px;border-radius:8px;font-size:0.84rem;font-weight:600;color:#fff;background:var(--ok);" data-i18n="rep.csv_daily">📥 匯出報表 CSV</a>
+          <a href="/api/reports/export.csv?type=telemetry&days=30" style="text-decoration:none;padding:7px 11px;border-radius:8px;font-size:0.84rem;font-weight:600;color:var(--text);border:1px solid var(--border);background:var(--bg);" data-i18n="rep.csv_raw">📥 匯出 30 天明細</a>
+        </div>
+      </div>
+      <div class="grid" id="reportKpiGrid" style="margin-bottom:14px;"></div>
+      <div class="chart-box" style="height:260px;"><canvas id="reportBarChart"></canvas></div>
+      <div style="overflow-x:auto;-webkit-overflow-scrolling:touch;margin-top:12px;">
+        <table style="width:100%;border-collapse:collapse;font-size:0.83rem;min-width:520px;">
+          <thead>
+            <tr style="border-bottom:1px solid var(--border);color:var(--muted);text-align:left;">
+              <th style="padding:7px 6px;" data-i18n="rep.col_period">日期 / 區間</th>
+              <th style="padding:7px 6px;" data-i18n="rep.col_pv">太陽能發電 (kWh)</th>
+              <th style="padding:7px 6px;" data-i18n="rep.col_saved">預估省下電費 (NT$)</th>
+              <th style="padding:7px 6px;" data-i18n="rep.col_co2">減碳量 (kg CO₂)</th>
+              <th style="padding:7px 6px;" data-i18n="rep.col_peak">峰值功率 (W)</th>
+              <th style="padding:7px 6px;" data-i18n="rep.col_soc">平均 SOC (%)</th>
+            </tr>
+          </thead>
+          <tbody id="reportTableBody"><tr><td colspan="6" style="padding:10px;color:var(--muted);">...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
   </div>
 
   <!-- 分頁 3：削峰填谷（尖峰放電＋離峰時間電價充電） -->
@@ -663,6 +697,19 @@ body.light-mode #peakShavePanel input[type="time"],
           <button class="btn-warn" onclick="resetDefaultInverterParams()" data-i18n="params.reset">↺ 恢復預設值</button>
         </div>
       </div>
+      <!-- 情境設定檔（Presets）工具列 -->
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 12px;margin-bottom:14px;border:1px solid var(--border);border-radius:10px;background:var(--bg);">
+        <strong style="font-size:0.86rem;" data-i18n="preset.label">📁 情境設定檔：</strong>
+        <select id="presetSelect" style="min-width:170px;padding:6px 10px;border-radius:8px;border:1px solid var(--border);background:var(--card);color:var(--text);font-size:0.86rem;">
+          <option value="">-- 選擇設定檔 --</option>
+        </select>
+        <button type="button" class="btn-ok" onclick="applySelectedPreset()" data-i18n="preset.apply">▶ 套用設定檔</button>
+        <button type="button" class="btn-primary" onclick="saveCurrentAsPreset()" data-i18n="preset.save_as">💾 另存目前參數</button>
+        <button type="button" onclick="deleteSelectedPreset()" data-i18n="preset.delete">🗑️ 刪除</button>
+        <button type="button" onclick="exportPresetsJson()" data-i18n="preset.export">📤 匯出 JSON</button>
+        <button type="button" onclick="document.getElementById('presetImportFile').click()" data-i18n="preset.import">📥 匯入 JSON</button>
+        <input type="file" id="presetImportFile" accept=".json" style="display:none" onchange="importPresetsJson(this)">
+      </div>
       <div class="form-grid" id="inverterParamsGrid"></div>
     </div>
   </div>
@@ -706,6 +753,107 @@ body.light-mode #peakShavePanel input[type="time"],
         <label data-i18n="sys.pv_rated_w">太陽能板有效總額定瓦數 (W)</label>
         <input type="number" id="pv_array_rated_w" min="100" max="50000" step="10">
       </div>
+      <div class="field">
+        <label data-i18n="sys.install_cost">系統建置總成本 (元，選填，計算回本進度)</label>
+        <input type="number" id="system_install_cost_ntd" min="0" max="10000000" step="1000">
+      </div>
+    </div>
+  </div>
+
+  <!-- 智慧家庭整合（Home Assistant + 太陽能餘電自動分流） -->
+  <div class="panel" id="smartHomePanel" style="margin-bottom:16px;border-left:4px solid #38bdf8;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+      <div>
+        <h3 style="margin:0;" data-i18n="sh.title">🏠 智慧家庭與太陽能餘電分流（Home Assistant + MQTT）</h3>
+        <div id="surplusLiveStatus" style="font-size:0.84rem;color:#38bdf8;margin-top:4px;">餘電分流狀態：--</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="btn-primary" onclick="saveSmartHomeSettings()" data-i18n="sh.save">💾 儲存智慧家庭設定</button>
+        <button type="button" onclick="publishHaNow()" data-i18n="sh.ha_pub">📡 立即發布 HA 探索</button>
+      </div>
+    </div>
+    <div class="toggle-group two-col">
+      <label class="toggle-row">
+        <span data-i18n="sh.ha_enabled">啟用 Home Assistant MQTT 自動探索</span>
+        <span class="toggle-switch"><input type="checkbox" id="cfg_ha_discovery_enabled"><span class="toggle-slider"></span></span>
+      </label>
+      <label class="toggle-row">
+        <span data-i18n="sh.surplus_enabled">啟用太陽能餘電自動分流（PV Surplus）</span>
+        <span class="toggle-switch"><input type="checkbox" id="cfg_surplus_enabled"><span class="toggle-slider"></span></span>
+      </label>
+    </div>
+    <div class="form-grid">
+      <div class="field"><label data-i18n="sh.ha_prefix">HA Discovery 前綴</label><input type="text" id="cfg_ha_discovery_prefix" placeholder="homeassistant"></div>
+      <div class="field"><label data-i18n="sh.ha_topic">HA 狀態發布主題</label><input type="text" id="cfg_ha_state_topic" placeholder="solar_hijack/state"></div>
+      <div class="field"><label data-i18n="sh.surplus_soc">餘電分流最低電池 SOC (%)</label><input type="number" id="cfg_surplus_min_soc" min="50" max="100" step="1"></div>
+      <div class="field"><label data-i18n="sh.surplus_on_w">開啟分流餘電門檻 (W)</label><input type="number" id="cfg_surplus_on_w" min="50" max="10000" step="50"></div>
+      <div class="field"><label data-i18n="sh.surplus_off_w">關閉分流餘電門檻 (W)</label><input type="number" id="cfg_surplus_off_w" min="0" max="5000" step="50"></div>
+      <div class="field"><label data-i18n="sh.surplus_hold">防抖冷卻時間 (秒)</label><input type="number" id="cfg_surplus_hold_sec" min="30" max="1800" step="30"></div>
+      <div class="field"><label data-i18n="sh.surplus_topic">智慧插座控制 MQTT 主題</label><input type="text" id="cfg_surplus_mqtt_topic" placeholder="cmnd/solar_surplus/POWER"></div>
+      <div class="field"><label data-i18n="sh.surplus_on_pl">開啟指令 Payload</label><input type="text" id="cfg_surplus_payload_on" placeholder="ON"></div>
+      <div class="field"><label data-i18n="sh.surplus_off_pl">關閉指令 Payload</label><input type="text" id="cfg_surplus_payload_off" placeholder="OFF"></div>
+    </div>
+    <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
+      <button type="button" class="btn-ok" onclick="testSurplus('on')" data-i18n="sh.test_on">⚡ 測試開啟 (ON)</button>
+      <button type="button" class="btn-warn" onclick="testSurplus('off')" data-i18n="sh.test_off">⏹️ 測試關閉 (OFF)</button>
+    </div>
+  </div>
+
+  <!-- 資料庫自動備份與下載 -->
+  <div class="panel" id="dbBackupPanel" style="margin-bottom:16px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+      <div>
+        <h3 style="margin:0;" data-i18n="bak.title">💾 資料庫自動備份與下載</h3>
+        <div style="font-size:0.83rem;color:var(--muted);margin-top:3px;" data-i18n="bak.desc">每日凌晨 03:30 自動線上備份並壓縮（保留最近 7 份），可隨時手動備份或下載。</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="btn-primary" onclick="createBackupNow()" data-i18n="bak.create">💾 立即建立備份</button>
+        <button type="button" onclick="loadBackups()" data-i18n="common.refresh">🔄 重新整理</button>
+      </div>
+    </div>
+    <div style="overflow-x:auto;">
+      <table style="width:100%;border-collapse:collapse;font-size:0.83rem;min-width:440px;">
+        <thead>
+          <tr style="border-bottom:1px solid var(--border);color:var(--muted);text-align:left;">
+            <th style="padding:6px;" data-i18n="bak.col_file">備份檔名</th>
+            <th style="padding:6px;" data-i18n="bak.col_size">大小</th>
+            <th style="padding:6px;" data-i18n="bak.col_time">建立時間</th>
+            <th style="padding:6px;" data-i18n="bak.col_dl">下載</th>
+          </tr>
+        </thead>
+        <tbody id="backupTableBody"><tr><td colspan="4" style="padding:8px;color:var(--muted);">...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- 系統操作與切換審計日誌 -->
+  <div class="panel" id="auditLogPanel" style="margin-bottom:16px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+      <h3 style="margin:0;" data-i18n="audit.title">📋 系統操作與切換審計日誌（Audit Log）</h3>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <select id="auditCategoryFilter" onchange="loadAuditLogs()" style="padding:6px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:0.84rem;">
+          <option value="" data-i18n="audit.cat_all">全部分類</option>
+          <option value="mode" data-i18n="audit.cat_mode">模式切換</option>
+          <option value="params" data-i18n="audit.cat_params">參數設定</option>
+          <option value="surplus" data-i18n="audit.cat_surplus">餘電分流</option>
+          <option value="inverter" data-i18n="audit.cat_inv">逆變器回覆</option>
+          <option value="system" data-i18n="audit.cat_sys">系統運維</option>
+        </select>
+        <button type="button" onclick="loadAuditLogs()" data-i18n="common.refresh">🔄 重新整理</button>
+      </div>
+    </div>
+    <div style="max-height:280px;overflow:auto;">
+      <table style="width:100%;border-collapse:collapse;font-size:0.82rem;min-width:500px;">
+        <thead>
+          <tr style="border-bottom:1px solid var(--border);color:var(--muted);text-align:left;">
+            <th style="padding:6px;" data-i18n="audit.col_time">時間</th>
+            <th style="padding:6px;" data-i18n="audit.col_actor">來源 / 使用者</th>
+            <th style="padding:6px;" data-i18n="audit.col_cat">分類</th>
+            <th style="padding:6px;" data-i18n="audit.col_detail">事件內容</th>
+          </tr>
+        </thead>
+        <tbody id="auditTableBody"><tr><td colspan="4" style="padding:8px;color:var(--muted);">...</td></tr></tbody>
+      </table>
     </div>
   </div>
 
@@ -980,9 +1128,16 @@ function switchTab(id, btn) {
     targetBtn.classList.add("active");
     targetBtn.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
   }
-  if (id === "hist") loadHistory(currentRange);
+  if (id === "hist") { loadHistory(currentRange); if (typeof loadReports === "function") loadReports(currentReportMode); }
   if (id === "tou") loadTouStats();
-  if (id === "params" && typeof loadInverterParams === "function") loadInverterParams();
+  if (id === "params") {
+    if (typeof loadInverterParams === "function") loadInverterParams();
+    if (typeof loadParamPresets === "function") loadParamPresets();
+  }
+  if (id === "sys") {
+    if (typeof loadBackups === "function") loadBackups();
+    if (typeof loadAuditLogs === "function") loadAuditLogs();
+  }
 }
 
 // 手機模式左右滑動切換分頁
@@ -1114,6 +1269,11 @@ function applyStatusToDOM(j) {
   if (j.smart_supply && j.smart_supply.text) {
     if (smartEl) smartEl.textContent = t("tou.cur_status", { val: j.smart_supply.text }, "目前狀態：" + j.smart_supply.text);
     if (dashSmartEl) dashSmartEl.textContent = j.smart_supply.text;
+  }
+  const surplusEl = document.getElementById("surplusLiveStatus");
+  if (surplusEl && j.surplus && j.surplus.text) {
+    surplusEl.textContent = t("sh.cur_status", { val: j.surplus.text }, "餘電分流狀態：" + j.surplus.text);
+    surplusEl.style.color = j.surplus.active ? "var(--ok)" : "#38bdf8";
   }
 }
 
@@ -1488,6 +1648,24 @@ async function loadSettings() {
   document.getElementById("alert_ctrl_temp").value = s.alert_ctrl_temp;
   const pvRatedEl = document.getElementById("pv_array_rated_w");
   if (pvRatedEl) pvRatedEl.value = s.pv_array_rated_w || "1933";
+  const costEl = document.getElementById("system_install_cost_ntd");
+  if (costEl) costEl.value = s.system_install_cost_ntd || "0";
+  const haEnEl = document.getElementById("cfg_ha_discovery_enabled");
+  if (haEnEl) haEnEl.checked = String(s.ha_discovery_enabled) === "1";
+  const surEnEl = document.getElementById("cfg_surplus_enabled");
+  if (surEnEl) surEnEl.checked = String(s.surplus_enabled) === "1";
+  const shMap = {
+    cfg_ha_discovery_prefix: "ha_discovery_prefix",
+    cfg_ha_state_topic: "ha_state_topic",
+    cfg_surplus_min_soc: "surplus_min_soc",
+    cfg_surplus_on_w: "surplus_on_w",
+    cfg_surplus_off_w: "surplus_off_w",
+    cfg_surplus_hold_sec: "surplus_hold_sec",
+    cfg_surplus_mqtt_topic: "surplus_mqtt_topic",
+    cfg_surplus_payload_on: "surplus_payload_on",
+    cfg_surplus_payload_off: "surplus_payload_off"
+  };
+  Object.entries(shMap).forEach(([id, k]) => { const el = document.getElementById(id); if (el && s[k] !== undefined) el.value = String(s[k]); });
   const tFields = ["tariff_summer_peak","tariff_summer_offpeak","tariff_nonsummer_peak","tariff_nonsummer_offpeak","batt_pack_cost_ntd","batt_cycle_life"];
   tFields.forEach(k => { const el = document.getElementById(k); if (el && s[k] !== undefined) el.value = s[k]; });
   const smEnEl = document.getElementById("cfg_smart_supply_enabled");
@@ -1624,10 +1802,11 @@ async function saveScheduleSettings() {
 
 async function savePvSpecSettings() {
   const val = document.getElementById("pv_array_rated_w")?.value || "1933";
+  const cost = document.getElementById("system_install_cost_ntd")?.value || "0";
   const res = await fetch("/api/settings", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ pv_array_rated_w: val })
+    body: JSON.stringify({ pv_array_rated_w: val, system_install_cost_ntd: cost })
   });
   const j = await res.json();
   toast(j.ok ? (j.message || t("common.saved")) : ("❌ " + (j.error || "")));
@@ -2145,6 +2324,275 @@ async function syncInverterParamsFromHost() {
 }
 
 // 已由 switchTab('params') 統一呼叫 loadInverterParams()，移除舊版重複 click 競態監聽
+
+// ================= 1. 發電統計與效益報表（日／月／年） =================
+let currentReportMode = "daily";
+let reportBarChartInst = null;
+
+async function loadReports(mode) {
+  currentReportMode = mode || "daily";
+  ["daily", "monthly", "yearly"].forEach(m => {
+    const b = document.getElementById("repBtn" + m.charAt(0).toUpperCase() + m.slice(1));
+    if (b) b.className = (m === currentReportMode) ? "btn-primary" : "";
+  });
+  try {
+    const res = await fetch("/api/reports/summary?mode=" + encodeURIComponent(currentReportMode));
+    const j = await res.json();
+    if (!j.ok) return;
+    const tot = j.totals || {};
+    const paybackSub = (tot.payback_pct !== null && tot.payback_pct !== undefined)
+      ? `回本進度 ${tot.payback_pct}%（成本 $${Number(tot.system_install_cost_ntd).toLocaleString()}）`
+      : `累計 ${tot.recorded_days || 0} 天｜總省 $${tot.all_time_saved_ntd || 0}`;
+    const kpiEl = document.getElementById("reportKpiGrid");
+    if (kpiEl) {
+      kpiEl.innerHTML = [
+        { lbl: t("rep.kpi_pv", null, "區間太陽能發電"), val: `${tot.period_pv_kwh || 0} kWh`, sub: `累計總發電 ${tot.all_time_pv_kwh || 0} kWh` },
+        { lbl: t("rep.kpi_saved", null, "區間省下電費"), val: `NT$ ${tot.period_saved_ntd || 0}`, sub: `累計省下 NT$ ${tot.all_time_saved_ntd || 0}` },
+        { lbl: t("rep.kpi_co2", null, "減少碳排放"), val: `${tot.period_co2_kg || 0} kg`, sub: `累計減碳 ${tot.all_time_co2_kg || 0} kg CO₂` },
+        { lbl: t("rep.kpi_roi", null, "長期累積 / 回本"), val: (tot.payback_pct !== null && tot.payback_pct !== undefined) ? `${tot.payback_pct}%` : `${tot.all_time_pv_kwh || 0} kWh`, sub: paybackSub }
+      ].map(c => `<div class="card"><div class="label">${escHtml(c.lbl)}</div><div class="val">${escHtml(c.val)}</div><div style="font-size:0.78rem;color:var(--muted);margin-top:4px;">${escHtml(c.sub)}</div></div>`).join("");
+    }
+    const items = j.items || [];
+    const tbody = document.getElementById("reportTableBody");
+    if (tbody) {
+      if (!items.length) {
+        tbody.innerHTML = `<tr><td colspan="6" style="padding:10px;color:var(--muted);">尚無彙總資料</td></tr>`;
+      } else {
+        tbody.innerHTML = [...items].reverse().map(r => `
+          <tr style="border-bottom:1px solid var(--border);">
+            <td style="padding:6px;">${escHtml(r.label)}</td>
+            <td style="padding:6px;font-weight:600;color:var(--ok);">${Number(r.pv_kwh || 0).toFixed(2)}</td>
+            <td style="padding:6px;">$${Number(r.saved_ntd || 0).toFixed(1)}</td>
+            <td style="padding:6px;">${Number(r.co2_kg || 0).toFixed(2)}</td>
+            <td style="padding:6px;">${Number(r.peak_pv_w || 0).toFixed(0)} W</td>
+            <td style="padding:6px;">${Number(r.avg_soc || 0).toFixed(0)}%</td>
+          </tr>
+        `).join("");
+      }
+    }
+    const ctx = document.getElementById("reportBarChart");
+    if (ctx && typeof Chart !== "undefined") {
+      if (reportBarChartInst) reportBarChartInst.destroy();
+      const isLight = document.body.classList.contains("light");
+      const textCol = isLight ? "#334155" : "#cbd5e1";
+      const gridCol = isLight ? "rgba(15,23,42,0.08)" : "rgba(148,163,184,0.12)";
+      reportBarChartInst = new Chart(ctx, {
+        type: "bar",
+        data: {
+          labels: items.map(x => x.label),
+          datasets: [{
+            label: t("rep.col_pv", null, "太陽能發電 (kWh)"),
+            data: items.map(x => Number(x.pv_kwh || 0)),
+            backgroundColor: "rgba(16, 185, 129, 0.75)",
+            borderColor: "#10b981",
+            borderWidth: 1,
+            borderRadius: 4
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {
+            legend: { labels: { color: textCol } },
+            tooltip: {
+              callbacks: {
+                afterLabel: (c) => {
+                  const row = items[c.dataIndex];
+                  return row ? `省下電費: NT$ ${Number(row.saved_ntd || 0).toFixed(1)} | 減碳: ${Number(row.co2_kg || 0).toFixed(2)} kg` : "";
+                }
+              }
+            }
+          },
+          scales: {
+            x: { ticks: { color: textCol, maxRotation: 45 }, grid: { color: gridCol } },
+            y: { beginAtZero: true, ticks: { color: textCol }, grid: { color: gridCol } }
+          }
+        }
+      });
+    }
+  } catch (e) {}
+}
+
+// ================= 2. 智慧家庭 (HA MQTT + 餘電分流) =================
+async function saveSmartHomeSettings() {
+  const body = {
+    ha_discovery_enabled: document.getElementById("cfg_ha_discovery_enabled")?.checked ? "1" : "0",
+    ha_discovery_prefix: document.getElementById("cfg_ha_discovery_prefix")?.value.trim() || "homeassistant",
+    ha_state_topic: document.getElementById("cfg_ha_state_topic")?.value.trim() || "solar_hijack/state",
+    surplus_enabled: document.getElementById("cfg_surplus_enabled")?.checked ? "1" : "0",
+    surplus_min_soc: document.getElementById("cfg_surplus_min_soc")?.value || "92",
+    surplus_on_w: document.getElementById("cfg_surplus_on_w")?.value || "400",
+    surplus_off_w: document.getElementById("cfg_surplus_off_w")?.value || "100",
+    surplus_hold_sec: document.getElementById("cfg_surplus_hold_sec")?.value || "180",
+    surplus_mqtt_topic: document.getElementById("cfg_surplus_mqtt_topic")?.value.trim() || "cmnd/solar_surplus/POWER",
+    surplus_payload_on: document.getElementById("cfg_surplus_payload_on")?.value.trim() || "ON",
+    surplus_payload_off: document.getElementById("cfg_surplus_payload_off")?.value.trim() || "OFF"
+  };
+  const res = await fetch("/api/settings", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
+  const j = await res.json();
+  toast(j.ok ? (j.message || t("common.saved")) : ("❌ " + (j.error || "")));
+  fetchStatus();
+}
+
+async function publishHaNow() {
+  const res = await fetch("/api/ha/publish", { method: "POST", headers: {"Content-Type": "application/json"}, body: "{}" });
+  const j = await res.json();
+  toast(j.ok ? ("✅ " + j.message) : ("❌ " + (j.error || "")));
+}
+
+async function testSurplus(state) {
+  const res = await fetch("/api/surplus/test", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ state }) });
+  const j = await res.json();
+  toast(j.ok ? ("✅ " + j.message) : ("❌ " + (j.error || "")));
+}
+
+// ================= 4A. 逆變器參數情境設定檔 (Presets) =================
+let _cachedPresets = [];
+
+async function loadParamPresets() {
+  try {
+    const res = await fetch("/api/param_presets");
+    const j = await res.json();
+    if (!j.ok) return;
+    _cachedPresets = j.presets || [];
+    const sel = document.getElementById("presetSelect");
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML = `<option value="">-- ${escHtml(t("preset.choose", null, "選擇情境設定檔"))} (${_cachedPresets.length}) --</option>` +
+      _cachedPresets.map(p => `<option value="${p.id}">${escHtml(p.name)} (${escHtml(p.updated_at)})</option>`).join("");
+    if (prev && _cachedPresets.some(p => String(p.id) === String(prev))) sel.value = prev;
+  } catch (e) {}
+}
+
+async function saveCurrentAsPreset() {
+  const name = prompt(t("preset.prompt_name", null, "請輸入情境設定檔名稱（例如：夏季晴天、陰雨備電、颱風備援）："));
+  if (!name || !name.trim()) return;
+  const params = {};
+  if (typeof INVERTER_PARAM_DEFS !== "undefined") {
+    INVERTER_PARAM_DEFS.forEach(p => {
+      const el = document.getElementById("ip_" + p.key);
+      if (el) params[p.key] = String(el.value).trim();
+    });
+  }
+  const res = await fetch("/api/param_presets", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ name: name.trim(), params })
+  });
+  const j = await res.json();
+  toast(j.ok ? ("✅ " + j.message) : ("❌ " + (j.error || "")));
+  if (j.ok) loadParamPresets();
+}
+
+async function applySelectedPreset() {
+  const sel = document.getElementById("presetSelect");
+  const pid = sel?.value;
+  if (!pid) { toast(t("preset.select_first", null, "請先選擇一個設定檔")); return; }
+  const preset = _cachedPresets.find(p => String(p.id) === String(pid));
+  if (!confirm(`確定要將設定檔「${preset ? preset.name : pid}」的差異參數寫入逆變器嗎？`)) return;
+  toast("⏳ 正在比對差異並寫入逆變器，請稍候...");
+  const res = await fetch(`/api/param_presets/${encodeURIComponent(pid)}/apply`, {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"
+  });
+  const j = await res.json();
+  toast(j.ok ? j.message : ("❌ " + (j.error || "")));
+  if (j.params && typeof renderInverterParamsForm === "function") renderInverterParamsForm(j.params);
+}
+
+async function deleteSelectedPreset() {
+  const pid = document.getElementById("presetSelect")?.value;
+  if (!pid) { toast(t("preset.select_first", null, "請先選擇一個設定檔")); return; }
+  const preset = _cachedPresets.find(p => String(p.id) === String(pid));
+  if (!confirm(`確定要刪除設定檔「${preset ? preset.name : pid}」嗎？`)) return;
+  const res = await fetch(`/api/param_presets/${encodeURIComponent(pid)}`, { method: "DELETE" });
+  const j = await res.json();
+  toast(j.ok ? ("✅ " + j.message) : ("❌ " + (j.error || "")));
+  if (j.ok) loadParamPresets();
+}
+
+function exportPresetsJson() {
+  if (!_cachedPresets.length) { toast("目前尚無可匯出的設定檔"); return; }
+  const blob = new Blob([JSON.stringify({ presets: _cachedPresets.map(p => ({ name: p.name, params: p.params })) }, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `solar_presets_${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+async function importPresetsJson(input) {
+  const file = input?.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const res = await fetch("/api/param_presets/import", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(parsed)
+    });
+    const j = await res.json();
+    toast(j.ok ? ("✅ " + j.message) : ("❌ " + (j.error || "")));
+    if (j.ok) loadParamPresets();
+  } catch (e) {
+    toast("❌ JSON 格式錯誤：" + e.message);
+  } finally {
+    input.value = "";
+  }
+}
+
+// ================= 4B & 4C. 資料庫備份與審計日誌 =================
+async function loadBackups() {
+  try {
+    const res = await fetch("/api/backups");
+    const j = await res.json();
+    const tbody = document.getElementById("backupTableBody");
+    if (!tbody || !j.ok) return;
+    const list = j.backups || [];
+    if (!list.length) {
+      tbody.innerHTML = `<tr><td colspan="4" style="padding:8px;color:var(--muted);">尚無備份檔，可點擊上方「立即建立備份」</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = list.map(b => `
+      <tr style="border-bottom:1px solid var(--border);">
+        <td style="padding:6px;font-family:monospace;">${escHtml(b.filename)}</td>
+        <td style="padding:6px;">${Number(b.size_kb).toFixed(1)} KB</td>
+        <td style="padding:6px;">${escHtml(b.mtime)}</td>
+        <td style="padding:6px;"><a href="/api/backups/download/${encodeURIComponent(b.filename)}" style="color:var(--primary);font-weight:600;text-decoration:none;">⬇️ 下載</a></td>
+      </tr>
+    `).join("");
+  } catch (e) {}
+}
+
+async function createBackupNow() {
+  toast("⏳ 正在建立線上壓縮備份...");
+  const res = await fetch("/api/backups/create", { method: "POST", headers: {"Content-Type": "application/json"}, body: "{}" });
+  const j = await res.json();
+  toast(j.ok ? ("✅ " + j.message) : ("❌ " + (j.error || "")));
+  if (j.ok) { loadBackups(); loadAuditLogs(); }
+}
+
+async function loadAuditLogs() {
+  try {
+    const cat = document.getElementById("auditCategoryFilter")?.value || "";
+    const res = await fetch("/api/audit_logs?limit=80" + (cat ? "&category=" + encodeURIComponent(cat) : ""));
+    const j = await res.json();
+    const tbody = document.getElementById("auditTableBody");
+    if (!tbody || !j.ok) return;
+    const list = j.logs || [];
+    const catLabel = { mode: "模式切換", params: "參數設定", surplus: "餘電分流", inverter: "逆變器", system: "系統運維" };
+    if (!list.length) {
+      tbody.innerHTML = `<tr><td colspan="4" style="padding:8px;color:var(--muted);">尚無審計紀錄</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = list.map(l => `
+      <tr style="border-bottom:1px solid var(--border);">
+        <td style="padding:6px;white-space:nowrap;color:var(--muted);">${escHtml(l.time_str)}</td>
+        <td style="padding:6px;white-space:nowrap;">${escHtml(l.actor)}</td>
+        <td style="padding:6px;white-space:nowrap;"><span class="badge">${escHtml(catLabel[l.category] || l.category)}</span></td>
+        <td style="padding:6px;">${escHtml(l.detail)}</td>
+      </tr>
+    `).join("");
+  } catch (e) {}
+}
 
 </script>
 
