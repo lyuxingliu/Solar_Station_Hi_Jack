@@ -2,7 +2,7 @@
 
 > 🌐 **Language**: [繁體中文](README.md) | **English** ｜ 📋 [Changelog](CHANGELOG.md)
 
-A completely local, cloud-free monitoring and control web console for **GPLX6.3K** (and compatible `VPHBQ` / `CSIPAM` hybrid solar inverters) paired with the **RWB1 Wi-Fi DTU**. By redirecting the DTU's MQTT traffic to a local **Mosquitto** broker, all telemetry, analytics, and remote parameter controls run privately on your own machine with **Flask + SQLite**.
+A completely local, cloud-free monitoring and control web console for **GPLX6.3K** (and hybrid solar inverters using the same proprietary RWB1 MQTT payload headers: `VPHBQ` telemetry / `CSIPAM` control) paired with the **RWB1 Wi-Fi DTU**. By redirecting the DTU's MQTT traffic to a local **Mosquitto** broker, all telemetry, analytics, and remote parameter controls run privately on your own machine with **Flask + SQLite**.
 
 ---
 
@@ -11,7 +11,7 @@ A completely local, cloud-free monitoring and control web console for **GPLX6.3K
 - **100% Local & Cloud-Free**: Intercepts RWB1 MQTT packets on your LAN — no vendor cloud servers or proprietary mobile app required.
 - **Real-Time Energy Flow Dashboard**: Interactive SVG diagram displaying Solar PV, AC Grid, Inverter, Battery, and Home Load with responsive desktop & mobile layouts (including mobile left/right swipe tab navigation).
 - **Coulomb-Counting Battery SOC**: Combines charge/discharge current integration with resting open-circuit voltage (OCV) auto-calibration so SOC doesn't artificially jump to 100% the moment charging starts.
-- **Full 34 Inverter Parameters Remote R/W (`[00]`–`[31]`, `[ECO]`)**: Automatically syncs live parameters from `VPHBQ` packets and writes updates via MQTT `CSIPAM`.
+- **Full 34 Inverter Parameters Remote R/W (`[00]`–`[31]`, `[ECO]`)**: Automatically syncs live parameters from proprietary RWB1 `VPHBQ` telemetry packets and writes updates via MQTT `CSIPAM` commands with `MAPAACK` write verification.
 - **Smart Supply Auto-Switch (`[02] UTI ↔ SOL`)**: Automatically switches to AC Grid Bypass (`UTI`) when solar is insufficient, battery is low, or load exceeds solar capacity; proactively wakes MPPT (`SOL`) when battery is full and solar Voc is strong (`≥ 80V`), with a 90-second MPPT warmup period.
 - **30-Day History Chart with Zoom & Pan**: Supports 1-day / 7-day / 30-day views, dual Y-axes, metric toggles, adjustable line width, mouse wheel zoom & drag pan, and mobile pinch-to-zoom & swipe pan.
 - **Grid Charge & Battery Discharge Cost Analysis**: Full 30-day session log with pagination (`15 / 30 / 50` rows/page), weekend off-peak tariff calculation, and battery depreciation ROI analysis.
