@@ -99,6 +99,29 @@
   .check-row { display: flex; align-items: flex-start; gap: 8px; margin: 8px 0; font-size: 0.94rem; cursor: pointer; line-height: 1.4; }
   .check-row input { width: 18px; height: 18px; flex-shrink: 0; margin-top: 2px; }
 
+  /* 統一滑動開關 (Toggle Switch) */
+  .toggle-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 9px 12px; margin: 6px 0; border-radius: 10px;
+    background: var(--bg); border: 1px solid var(--border);
+    font-size: 0.9rem; cursor: pointer; user-select: none; line-height: 1.35;
+  }
+  .toggle-switch { position: relative; display: inline-block; width: 44px; height: 24px; flex-shrink: 0; }
+  .toggle-switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+  .toggle-slider {
+    position: absolute; inset: 0; border-radius: 999px;
+    background: var(--border); transition: background 0.2s;
+  }
+  .toggle-slider::before {
+    content: ""; position: absolute; left: 3px; top: 3px; width: 18px; height: 18px;
+    border-radius: 50%; background: #fff; transition: transform 0.2s;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+  }
+  .toggle-switch input:checked + .toggle-slider { background: var(--ok); }
+  .toggle-switch input:checked + .toggle-slider::before { transform: translateX(20px); }
+  .toggle-group { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-bottom: 12px; }
+  @media (min-width: 768px) { .toggle-group.two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
   /* 歷史曲線控制 */
   .chip-wrap { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 14px; }
   .chip {
@@ -449,66 +472,53 @@ body.light-mode #peakShavePanel input[type="time"],
   </div>
 
   <div class="panel" id="smartSupplyPanel" style="margin-top:14px;border-left:4px solid var(--ok);">
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
       <div>
-        <h3 style="margin:0;" data-i18n="tou.smart_title">🧠 智慧供電模式（由系統自動切換 [02] UTI ↔ SOL，不浪費電池）</h3>
+        <h3 style="margin:0;" data-i18n="tou.smart_title">🧠 智慧供電模式（四階段 [02] UTI ↔ SOL 自動切換）</h3>
         <div id="smartSupplyLiveStatus" style="font-size:0.86rem;color:var(--ok);margin-top:4px;">目前狀態：讀取中...</div>
       </div>
       <button type="button" class="btn-ok" onclick="saveSmartSupplySettings()" data-i18n="tou.smart_save">💾 儲存智慧供電設定</button>
     </div>
     <p style="font-size:0.84rem;color:var(--muted);margin-top:0;" data-i18n="tou.smart_desc">
-      太陽能不足、無日照、或負載超出太陽能供電能力時，由系統自動切為 UTI（市電優先）改走市電供電、讓太陽能專心幫電池充電；等日照充足再自動切回 SOL（太陽能優先）吃免費太陽能，避免白白抽乾電池。
+      (1) 日照升起（PV ≥ 60V）切 SOL 由逆變器自動調節太陽能與電池；(2) 日落（PV &lt; 30V）自動切 UTI 走市電保留電池；(3) 低電保護時日出先以太陽能回充；(4) 離峰時段可由市電充滿後自動回 SOL。
     </p>
+    <div class="toggle-group">
+      <label class="toggle-row">
+        <span data-i18n="tou.smart_enabled">啟用智慧供電自動切換（推薦）</span>
+        <span class="toggle-switch"><input type="checkbox" id="cfg_smart_supply_enabled"><span class="toggle-slider"></span></span>
+      </label>
+    </div>
     <div class="form-grid">
-      <div class="field">
-        <label data-i18n="tou.smart_enabled">智慧供電自動切換開關</label>
-        <select id="cfg_smart_supply_enabled">
-          <option value="1" data-i18n="tou.smart_on">開啟（推薦：保護鉛酸電池）</option>
-          <option value="0" data-i18n="tou.smart_off">關閉（交由逆變器自行運作）</option>
-        </select>
-      </div>
       <div class="field">
         <label data-i18n="tou.smart_min_soc">電池最低保護 SOC (%)（低於即強制切 UTI）</label>
         <input type="number" id="cfg_smart_min_soc" min="20" max="90" step="5" value="60">
       </div>
       <div class="field">
-        <label data-i18n="tou.smart_min_pv">切換太陽能供電最低 PV 功率 (W)</label>
-        <input type="number" id="cfg_smart_min_pv_w" min="100" max="2000" step="50" value="300">
-      </div>
-      <div class="field">
-        <label data-i18n="tou.smart_max_disch">允許電池補貼上限 (W)（超過即切 UTI 走市電）</label>
-        <input type="number" id="cfg_smart_max_disch_w" min="50" max="1500" step="50" value="250">
-      </div>
-      <div class="field">
-        <label data-i18n="tou.smart_hold_sec">防抖動冷卻時間 (秒)（避免陰晴交界頻繁切換）</label>
+        <label data-i18n="tou.smart_hold_sec">日出切換防抖冷卻時間 (秒)</label>
         <input type="number" id="cfg_smart_hold_sec" min="60" max="900" step="30" value="180">
       </div>
     </div>
   </div>
 
   <div class="panel" id="peakShavePanel" style="margin-top:14px;">
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
       <div>
         <h3 style="margin:0;" data-i18n="tou.peak_title">🔋 削峰放電設定（尖峰時段電池供電 · SBU）</h3>
         <div id="peakShaveLiveStatus" style="font-size:0.86rem;color:#38bdf8;margin-top:4px;">目前狀態：讀取中...</div>
       </div>
       <button type="button" class="btn-primary" onclick="savePeakShaveSettings()" data-i18n="tou.peak_save">💾 儲存削峰設定</button>
     </div>
+    <div class="toggle-group two-col">
+      <label class="toggle-row">
+        <span data-i18n="tou.peak_enabled">啟用削峰放電</span>
+        <span class="toggle-switch"><input type="checkbox" id="cfg_peak_shave_enabled"><span class="toggle-slider"></span></span>
+      </label>
+      <label class="toggle-row">
+        <span data-i18n="tou.peak_notify">削峰訊息推播（ntfy）</span>
+        <span class="toggle-switch"><input type="checkbox" id="cfg_peak_shave_notify"><span class="toggle-slider"></span></span>
+      </label>
+    </div>
     <div class="form-grid">
-      <div class="field">
-        <label data-i18n="tou.peak_enabled">削峰放電開關</label>
-        <select id="cfg_peak_shave_enabled">
-          <option value="1" data-i18n="common.on">開啟</option>
-          <option value="0" data-i18n="common.off">關閉</option>
-        </select>
-      </div>
-      <div class="field">
-        <label data-i18n="tou.peak_notify">削峰訊息推播（ntfy）</label>
-        <select id="cfg_peak_shave_notify">
-          <option value="1" data-i18n="tou.peak_notify_on">開啟（啟動／結束／保護時推播）</option>
-          <option value="0" data-i18n="tou.peak_notify_off">關閉（僅寫入系統紀錄）</option>
-        </select>
-      </div>
       <div class="field">
         <label data-i18n="tou.peak_start">電池供電開始時間</label>
         <input type="time" id="cfg_peak_shave_start" value="16:00">
@@ -530,12 +540,20 @@ body.light-mode #peakShavePanel input[type="time"],
   </div>
 
     <div class="panel">
-      <h3 data-i18n="tou.sched_title">⚡ 填谷充電設定（台灣兩段式時間電價離峰補電 · 01/03）</h3>
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+        <h3 style="margin:0;" data-i18n="tou.sched_title">⚡ 填谷充電設定（時間電價離峰補電 · 01/03）</h3>
+        <button type="button" class="btn-primary" onclick="saveScheduleSettings()" data-i18n="tou.sched_save">💾 儲存排程設定</button>
+      </div>
       <p style="font-size:0.86rem;color:var(--muted);margin-top:0;" data-i18n="tou.sched_desc">
         離峰充電時段自動切換為「只用市電 (01)」，其餘尖峰時段切換為「只用太陽能 (03)」。支援跨午夜（如 22:30-07:30）與多時段逗號分隔（如 00:00-06:00,11:00-14:00）。
       </p>
-      <label class="check-row"><input type="checkbox" id="schedule_enabled"> <span data-i18n="tou.sched_enabled">啟用自動時間電價排程</span></label>
-      <div class="form-grid" style="margin-top:12px;">
+      <div class="toggle-group">
+        <label class="toggle-row">
+          <span data-i18n="tou.sched_enabled">啟用自動時間電價排程</span>
+          <span class="toggle-switch"><input type="checkbox" id="schedule_enabled"><span class="toggle-slider"></span></span>
+        </label>
+      </div>
+      <div class="form-grid" style="margin-top:10px;">
         <div class="field">
           <label data-i18n="tou.summer_win">夏月平日離峰充電時段（6/1 ～ 9/30）</label>
           <input type="text" id="summer_windows" placeholder="00:00-09:00">
@@ -551,17 +569,24 @@ body.light-mode #peakShavePanel input[type="time"],
       </div>
 
       <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;">
-      <h3 data-i18n="tou.holiday_title">🗓️ 假日模式設定</h3>
-      <label class="check-row"><input type="checkbox" id="weekend_is_holiday"> <span data-i18n="tou.weekend_holiday">週六、週日自動套用假日模式</span></label>
-      <label class="check-row"><input type="checkbox" id="manual_holiday_mode"> <span data-i18n="tou.manual_holiday">手動強制開啟假日模式（國定假日 / 連假用）</span></label>
-      <label class="check-row"><input type="checkbox" id="holiday_all_day_charge"> <span data-i18n="tou.holiday_all_day">假日全天離峰皆允許市電充電（不勾則依下方假日自訂時段）</span></label>
+      <h3 style="margin:0 0 10px;" data-i18n="tou.holiday_title">🗓️ 假日模式設定</h3>
+      <div class="toggle-group">
+        <label class="toggle-row">
+          <span data-i18n="tou.weekend_holiday">週六、週日自動套用假日模式</span>
+          <span class="toggle-switch"><input type="checkbox" id="weekend_is_holiday"><span class="toggle-slider"></span></span>
+        </label>
+        <label class="toggle-row">
+          <span data-i18n="tou.manual_holiday">手動強制開啟假日模式（國定假日 / 連假用）</span>
+          <span class="toggle-switch"><input type="checkbox" id="manual_holiday_mode"><span class="toggle-slider"></span></span>
+        </label>
+        <label class="toggle-row">
+          <span data-i18n="tou.holiday_all_day">假日全天離峰皆允許市電充電（不勾則依下方假日自訂時段）</span>
+          <span class="toggle-switch"><input type="checkbox" id="holiday_all_day_charge"><span class="toggle-slider"></span></span>
+        </label>
+      </div>
       <div class="field" style="max-width:360px;margin-top:8px;">
         <label data-i18n="tou.holiday_win">假日自訂充電時段</label>
         <input type="text" id="holiday_windows" placeholder="00:00-23:59">
-      </div>
-
-      <div style="margin-top:16px;">
-        <button class="btn-primary" onclick="saveScheduleSettings()" data-i18n="tou.sched_save">💾 儲存排程設定</button>
       </div>
     </div>
 
@@ -630,7 +655,7 @@ body.light-mode #peakShavePanel input[type="time"],
         <div>
           <h3 style="margin:0;" data-i18n="params.title">🎛️ 逆變器參數設定（免原廠 App）</h3>
           <div style="font-size:0.84rem;color:var(--muted);margin-top:4px;">
-            <span class="badge badge-ok" data-i18n="params.badge_rw">可遠端寫入</span> <span data-i18n="params.desc">全部參數 [00]~[31]、[ECO] 均支援即時同步並透過 MQTT CSIPAM 下發逆變器（寫入後約 5~12 秒自動同步回報；請勿隨意更改 [20] 波特率以免中斷通訊）。</span>
+            <span data-i18n="params.desc">全部參數 [00]~[31]、[ECO] 均支援即時同步並透過 MQTT CSIPAM 下發逆變器（寫入後約 5~12 秒自動同步回報；請勿隨意更改 [20] 波特率以免中斷通訊）。</span>
           </div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -664,6 +689,22 @@ body.light-mode #peakShavePanel input[type="time"],
           <option value="ja">日本語 (Japanese)</option>
           <option value="ko">한국어 (Korean)</option>
         </select>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel" id="pvSpecPanel" style="margin-bottom:16px;border-left:4px solid var(--ok);">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+      <div>
+        <h3 style="margin:0;" data-i18n="sys.pv_spec_title">☀️ 系統硬體參數（太陽能陣列規格）</h3>
+        <div style="font-size:0.84rem;color:var(--muted);margin-top:4px;" data-i18n="sys.pv_spec_desc">用於推估當下全力可發電量 (Wh) 與 MPPT 日照利用效率，增減太陽能板時可隨時調整。</div>
+      </div>
+      <button type="button" class="btn-ok" onclick="savePvSpecSettings()" data-i18n="sys.pv_spec_save">💾 儲存硬體參數</button>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label data-i18n="sys.pv_rated_w">太陽能板有效總額定瓦數 (W)</label>
+        <input type="number" id="pv_array_rated_w" min="100" max="50000" step="10">
       </div>
     </div>
   </div>
@@ -733,24 +774,30 @@ body.light-mode #peakShavePanel input[type="time"],
 
 <script>
 const METRICS = [
-{ key: "grid_voltage", label: "輸入電壓", unit: "V", color: "#2563eb" },
-{ key: "grid_freq", label: "輸入頻率", unit: "Hz", color: "#93c5fd" },
-{ key: "output_voltage", label: "輸出電壓", unit: "V", color: "#16a34a" },
-{ key: "output_freq", label: "輸出頻率", unit: "Hz", color: "#86efac" },
-{ key: "battery_voltage", label: "電池電壓", unit: "V", color: "#f59e0b" },
-{ key: "battery_soc", label: "電池容量", unit: "%", color: "#fde047" },
-{ key: "usable_kwh", label: "可用剩餘電量 (50%DoD)", unit: "kWh", color: "#a3e635" },
-{ key: "inv_charge_current", label: "逆變器充電電流", unit: "A", color: "#7c3aed" },
-{ key: "ctrl_charge_current", label: "控制器充電電流", unit: "A", color: "#d8b4fe" },
-{ key: "load_percent", label: "負載百分比", unit: "%", color: "#ef4444" },
-{ key: "inv_temp", label: "機器溫度", unit: "°C", color: "#f97316" },
-{ key: "ctrl_temp", label: "控制器溫度", unit: "°C", color: "#ec4899" },
+// 第 1 列：太陽能發電
+{ key: "pv_power", label: "太陽能板功率", unit: "W", color: "#14b8a6" },
+{ key: "est_potential_pv_wh", label: "預估可發電量", unit: "Wh", color: "#34d399", dashOnly: true },
+{ key: "today_pv_kwh", label: "今日發電量", unit: "kWh", color: "#10b981", dashOnly: true },
 { key: "pv_voltage", label: "太陽能板電壓", unit: "V", color: "#0284c7" },
 { key: "pv_current", label: "太陽能板電流", unit: "A", color: "#22d3ee" },
-{ key: "pv_power", label: "太陽能板功率", unit: "W", color: "#14b8a6" },
-{ key: "est_output_w", label: "估算輸出功率", unit: "W", color: "#f43f5e" },
+// 第 2 列：儲能電池與 MPPT
+{ key: "battery_soc", label: "電池容量", unit: "%", color: "#fde047" },
+{ key: "battery_voltage", label: "電池電壓", unit: "V", color: "#f59e0b" },
+{ key: "usable_kwh", label: "可用剩餘電量 (50%DoD)", unit: "kWh", color: "#a3e635" },
+{ key: "est_rem_hours", label: "推估剩餘可用時數", unit: "h", color: "#eab308" },
 { key: "mppt_eff", label: "MPPT 充電效率", unit: "%", color: "#10b981" },
-{ key: "est_rem_hours", label: "推估剩餘可用時數", unit: "h", color: "#eab308" }
+// 第 3 列：家電負載、交流輸出與機器溫度
+{ key: "est_output_w", label: "估算輸出功率", unit: "W", color: "#f43f5e" },
+{ key: "load_percent", label: "負載百分比", unit: "%", color: "#ef4444" },
+{ key: "output_voltage", label: "輸出電壓", unit: "V", color: "#16a34a" },
+{ key: "output_freq", label: "輸出頻率", unit: "Hz", color: "#86efac" },
+{ key: "inv_temp", label: "機器溫度", unit: "°C", color: "#f97316" },
+// 第 4 列：市電輸入、充電電流與控制器溫度
+{ key: "grid_voltage", label: "輸入電壓", unit: "V", color: "#2563eb" },
+{ key: "grid_freq", label: "輸入頻率", unit: "Hz", color: "#93c5fd" },
+{ key: "ctrl_charge_current", label: "控制器充電電流", unit: "A", color: "#d8b4fe" },
+{ key: "inv_charge_current", label: "逆變器充電電流", unit: "A", color: "#7c3aed" },
+{ key: "ctrl_temp", label: "控制器溫度", unit: "°C", color: "#ec4899" }
 ];
 
 const DEFAULT_VISIBLE = ["battery_voltage", "battery_soc", "pv_power", "load_percent"];
@@ -935,6 +982,7 @@ function switchTab(id, btn) {
   }
   if (id === "hist") loadHistory(currentRange);
   if (id === "tou") loadTouStats();
+  if (id === "params" && typeof loadInverterParams === "function") loadInverterParams();
 }
 
 // 手機模式左右滑動切換分頁
@@ -994,7 +1042,7 @@ function initUI() {
   }).join("");
 
   const chips = document.getElementById("metricChips");
-  chips.innerHTML = METRICS.map(m => {
+  chips.innerHTML = METRICS.filter(m => !m.dashOnly).map(m => {
     const act = visibleMetrics.includes(m.key) ? "active" : "";
     const lbl = escHtml(t("metric." + m.key, null, m.label));
     return `<div class="chip ${act}" id="chip_${m.key}" onclick="toggleMetric('${m.key}')">
@@ -1438,13 +1486,14 @@ async function loadSettings() {
   document.getElementById("alert_batt_low_v").value = s.alert_batt_low_v;
   document.getElementById("alert_inv_temp").value = s.alert_inv_temp;
   document.getElementById("alert_ctrl_temp").value = s.alert_ctrl_temp;
+  const pvRatedEl = document.getElementById("pv_array_rated_w");
+  if (pvRatedEl) pvRatedEl.value = s.pv_array_rated_w || "1933";
   const tFields = ["tariff_summer_peak","tariff_summer_offpeak","tariff_nonsummer_peak","tariff_nonsummer_offpeak","batt_pack_cost_ntd","batt_cycle_life"];
   tFields.forEach(k => { const el = document.getElementById(k); if (el && s[k] !== undefined) el.value = s[k]; });
+  const smEnEl = document.getElementById("cfg_smart_supply_enabled");
+  if (smEnEl && s.smart_supply_enabled !== undefined) smEnEl.checked = String(s.smart_supply_enabled) === "1";
   const smMap = {
-    cfg_smart_supply_enabled: "smart_supply_enabled",
     cfg_smart_min_soc: "smart_min_soc",
-    cfg_smart_min_pv_w: "smart_min_pv_w",
-    cfg_smart_max_disch_w: "smart_max_disch_w",
     cfg_smart_hold_sec: "smart_hold_sec"
   };
   Object.entries(smMap).forEach(([id, k]) => { const el = document.getElementById(id); if (el && s[k] !== undefined) el.value = String(s[k]); });
@@ -1454,10 +1503,8 @@ async function loadSettings() {
 
 async function saveSmartSupplySettings() {
   const body = {
-    smart_supply_enabled: document.getElementById("cfg_smart_supply_enabled")?.value || "1",
+    smart_supply_enabled: document.getElementById("cfg_smart_supply_enabled")?.checked ? "1" : "0",
     smart_min_soc: document.getElementById("cfg_smart_min_soc")?.value || "60",
-    smart_min_pv_w: document.getElementById("cfg_smart_min_pv_w")?.value || "300",
-    smart_max_disch_w: document.getElementById("cfg_smart_max_disch_w")?.value || "250",
     smart_hold_sec: document.getElementById("cfg_smart_hold_sec")?.value || "180"
   };
   const res = await fetch("/api/settings", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
@@ -1575,6 +1622,18 @@ async function saveScheduleSettings() {
   const j = await res.json(); toast(j.message || "已儲存"); fetchStatus();
 }
 
+async function savePvSpecSettings() {
+  const val = document.getElementById("pv_array_rated_w")?.value || "1933";
+  const res = await fetch("/api/settings", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ pv_array_rated_w: val })
+  });
+  const j = await res.json();
+  toast(j.ok ? (j.message || t("common.saved")) : ("❌ " + (j.error || "")));
+  fetchStatus();
+}
+
 async function saveSysSettings() {
   const body = {
     user_email: document.getElementById("user_email").value,
@@ -1674,7 +1733,7 @@ const val = values[def.key] !== undefined ? values[def.key] : "";
 const isRo = def.cap === "ro";
 const lbl = escHtml(t("param." + def.key, null, def.label));
 const badge = def.cap === "rw"
-  ? `<span class="badge badge-ok" style="margin-left:6px;font-size:0.7rem;">${escHtml(t("params.badge_rw", null, "可遠端寫入"))}</span>`
+  ? ""
   : (isRo
     ? `<span class="badge badge-primary" style="margin-left:6px;font-size:0.7rem;">${escHtml(t("params.badge_ro", null, "即時唯讀同步"))}</span>`
     : `<span class="badge" style="margin-left:6px;font-size:0.7rem;background:var(--chip-bg);color:var(--muted);">${escHtml(t("params.badge_local", null, "僅本機紀錄"))}</span>`);
@@ -1714,25 +1773,47 @@ if (grid) grid.innerHTML = `<div style="color:var(--danger);">無法連線至 /a
 }
 }
 
+let _savingInvParams = false;
 async function saveInverterParams() {
-const params = {};
-INVERTER_PARAM_DEFS.forEach(def => {
-if (def.cap === "ro") return;
-const el = document.getElementById("prm_" + def.key);
-if (el) params[def.key] = el.value;
-});
-const res = await fetch("/api/inverter_params", {
-method: "POST",
-headers: {"Content-Type": "application/json"},
-body: JSON.stringify({ action: "save", params })
-});
-const j = await res.json();
-toast(j.ok ? (j.message || "已儲存") : ("❌ " + (j.error || "儲存失敗")));
-fetchStatus();
-if (j.dispatched && j.dispatched.length > 0) {
-  setTimeout(loadInverterParams, 5000);
-  setTimeout(loadInverterParams, 12000);
-}
+  if (_savingInvParams) return;
+  const params = {};
+  const snap = _lastInvParams || {};
+  INVERTER_PARAM_DEFS.forEach(def => {
+    if (def.cap === "ro") return;
+    const el = document.getElementById("prm_" + def.key);
+    if (!el) return;
+    const curVal = String(el.value).trim();
+    const oldVal = snap[def.key] !== undefined ? String(snap[def.key]).trim() : null;
+    if (oldVal === null || curVal !== oldVal) {
+      params[def.key] = curVal;
+    }
+  });
+  if (Object.keys(params).length === 0) {
+    toast(t("common.saved", null, "無變更項目"));
+    return;
+  }
+  _savingInvParams = true;
+  const saveBtn = document.querySelector('#tab-params button[onclick="saveInverterParams()"]');
+  const origTxt = saveBtn ? saveBtn.textContent : "";
+  if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = "⏳ 寫入確認中..."; }
+  try {
+    const res = await fetch("/api/inverter_params", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ action: "save", params })
+    });
+    const j = await res.json();
+    if (j.params) {
+      renderInverterParamsForm(j.params);
+    }
+    toast(j.ok ? (j.message || t("common.saved")) : ("❌ " + (j.error || "儲存失敗")));
+    fetchStatus();
+  } catch (e) {
+    toast("❌ 寫入連線失敗：" + e);
+  } finally {
+    _savingInvParams = false;
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = origTxt; }
+  }
 }
 
 async function resetDefaultInverterParams() {
@@ -1974,8 +2055,14 @@ async function loadPeakShaveSettings() {
       if (el && cfg[key] !== undefined) el.value = String(cfg[key]);
       else if (el && def !== undefined) el.value = def;
     };
-    setVal("cfg_peak_shave_enabled", "peak_shave_enabled", "0");
-    setVal("cfg_peak_shave_notify", "peak_shave_notify", "1");
+    const setChk = (id, key, def) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      const v = cfg[key] !== undefined ? String(cfg[key]) : def;
+      el.checked = (v === "1");
+    };
+    setChk("cfg_peak_shave_enabled", "peak_shave_enabled", "0");
+    setChk("cfg_peak_shave_notify", "peak_shave_notify", "1");
     setVal("cfg_peak_shave_start", "peak_shave_start", "16:00");
     setVal("cfg_peak_shave_end", "peak_shave_end", "22:00");
     setVal("cfg_peak_shave_min_soc", "peak_shave_min_soc", "50");
@@ -1986,8 +2073,8 @@ async function loadPeakShaveSettings() {
 
 async function savePeakShaveSettings() {
   const payload = {
-    peak_shave_enabled: document.getElementById("cfg_peak_shave_enabled")?.value || "0",
-    peak_shave_notify: document.getElementById("cfg_peak_shave_notify")?.value || "1",
+    peak_shave_enabled: document.getElementById("cfg_peak_shave_enabled")?.checked ? "1" : "0",
+    peak_shave_notify: document.getElementById("cfg_peak_shave_notify")?.checked ? "1" : "0",
     peak_shave_start: document.getElementById("cfg_peak_shave_start")?.value || "17:00",
     peak_shave_end: document.getElementById("cfg_peak_shave_end")?.value || "22:00",
     peak_shave_min_soc: document.getElementById("cfg_peak_shave_min_soc")?.value || "50",
@@ -2057,12 +2144,7 @@ async function syncInverterParamsFromHost() {
   }
 }
 
-document.addEventListener("click", (ev) => {
-  const btn = ev.target.closest("button, .tab-btn, a");
-  if (btn && btn.textContent && btn.textContent.includes("逆變器參數設定")) {
-    syncInverterParamsFromHost();
-  }
-});
+// 已由 switchTab('params') 統一呼叫 loadInverterParams()，移除舊版重複 click 競態監聽
 
 </script>
 

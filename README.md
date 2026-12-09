@@ -123,7 +123,16 @@ python3 -c "import secrets; print(secrets.token_hex(16))" > .widget_token
 chmod 600 .widget_token
 ```
 
-### 5. 設定 Mosquitto 與區網 DNS 攔截
+### 5. 四色光電 RWB1 採集器設定、Mosquitto 與區網 DNS 劫持（夾持）
+
+#### 5.1 四色光電 RWB1 Wi-Fi 採集器設定步驟
+1. **硬體接線**：將 RWB1 Wi-Fi 採集器接至逆變器 RS232 / COM 通訊埠並上電（請確認逆變器 `[20 BAU]` 通訊波特率維持原廠預設 `2400`，勿隨意變更）。
+2. **Wi-Fi 配網（限 2.4 GHz）**：
+   - 使用四色光電原廠 App（或長按 RWB1 重置鍵進入 AP 配網模式）將採集器連上家中 **2.4 GHz Wi-Fi**（不支援 5 GHz）。
+   - 連線成功後，強烈建議於路由器 **DHCP 靜態配發（Static Lease）** 為 RWB1 指定一組固定區網 IP（例如 `192.168.1.100`），方便後續防火牆只放行此 IP 連線 `1883` 埠。
+3. **確認網路通暢**：先確認在路由器用戶端清單中可看到 RWB1 取得固定 IP。
+
+#### 5.2 設定本機 Mosquitto MQTT Broker
 
 > ⚠️ **Mosquitto 2.x 重要提醒**（Debian 12 / Ubuntu 22.04+ / Raspberry Pi OS Bookworm 等較新系統）：預設只監聽 `127.0.0.1` 且禁止匿名連線，必須新增以下設定才能讓區網內的 RWB1 採集器連線，同時避免暴露到公網。
 
@@ -136,20 +145,44 @@ listener 1883 <本機區網IPv4>
 allow_anonymous true
 ```
 
-重新啟動 Mosquitto 並啟用開機自啟：
+重新啟動 Mosquitto 並啟用開機自啟（建議同時以防火牆僅放行 RWB1 固定 IP 連入 `1883` 埠）：
 
 ```bash
 sudo systemctl enable --now mosquitto
 sudo systemctl restart mosquitto
+# Ubuntu / Debian ufw 防火牆範例（可選）
+sudo ufw allow from <RWB1固定區網IP> to any port 1883 proto tcp
 ```
 
-接著在區網路由器（如 OpenWrt / AdGuard Home / Pi-hole / dnsmasq）中，將四色光伏 RWB1 原廠 MQTT 網域解析至 `<本機區網IPv4>`，然後執行：
+#### 5.3 區網 DNS 劫持（夾持）步驟
+將 RWB1 原廠雲端 MQTT 伺服器網域指向本機 `<本機區網IPv4>`，讓採集器在不知情下改連本機 Mosquitto：
 
-```bash
-mosquitto_sub -h 127.0.0.1 -t '#' -v
-```
-
-觀察收到的 Topic 即可取得您的 20 碼 `dtu_id`，將其填入 `config.json`。
+1. **查出您的 RWB1 連線之原廠 MQTT 網域**：
+   - 依 RWB1 韌體批次不同，連線之雲端 MQTT 網域可能略有差異。
+   - 在路由器或本地 DNS 伺服器（AdGuard Home / Pi-hole / OpenWrt）開啟 DNS 查詢紀錄，篩選 `<RWB1固定區網IP>`，觀察它開機後持續查詢並連線 `1883` 埠的網域名稱（即為 `<原廠MQTT網域>`）。
+2. **新增本地 DNS 覆寫（劫持）規則（依環境擇一）**：
+   - **AdGuard Home**：進入 `過濾器 → DNS 重寫 → 新增 DNS 重寫`
+     - 網域：`<原廠MQTT網域>`
+     - 回應：`<本機區網IPv4>`
+   - **Pi-hole**：進入 `Local DNS → DNS Records`
+     - Domain：`<原廠MQTT網域>`
+     - IP Address：`<本機區網IPv4>`
+   - **OpenWrt / dnsmasq**：於 `/etc/dnsmasq.conf`（或 LuCI → 網路 → DHCP 與 DNS → 一般設定 → 位址）加入：
+     ```conf
+     address=/<原廠MQTT網域>/<本機區網IPv4>
+     ```
+     存檔後重啟：`/etc/init.d/dnsmasq restart`
+   - **MikroTik / UniFi / 其他路由器**：於 Static DNS Entry 新增 `<原廠MQTT網域>` → `<本機區網IPv4>`，並確認 RWB1 取得的是區網路由器的 DNS（而非硬編碼 `8.8.8.8`；若路由器支援，可加一條針對 `<RWB1固定區網IP>` 的 UDP/53 透明轉向規則至路由器 DNS）。
+3. **重新上電 RWB1 並驗證劫持成功**：
+   - 拔插 RWB1 電源（讓採集器重新查詢 DNS 並建立 MQTT 連線），於本機執行：
+     ```bash
+     mosquitto_sub -h 127.0.0.1 -t '#' -v
+     ```
+   - 若約 10~60 秒內看到類似以下封包進來，即代表 DNS 劫持成功：
+     ```text
+     dtu/14237111995878xxxxxx/pub/event/dev_event_post {"c":2,...,"co":"VlBIQlE..."}
+     ```
+   - 將 Topic 中的 **20 碼設備編號** 填入 `config.json` 的 `dtu_id` 欄位即可！
 
 ### 6. 設定背景常駐服務（Linux systemd）
 

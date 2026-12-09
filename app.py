@@ -252,6 +252,8 @@ latest_data = {
     "pv_voltage": 0,
     "pv_current": 0.0,
     "pv_power": 0.0,
+    "today_pv_kwh": 0.0,
+    "est_potential_pv_wh": 0,
     "inv_status_code": 20,
     "ctrl_status_code": 20,
     "run_mode_code": 0,
@@ -316,6 +318,8 @@ DEFAULT_SETTINGS = {
     "smart_hold_sec": "180",
     # 介面顯示語系 ("auto" 依作業系統/瀏覽器自動偵測，或指定 zh-TW / zh-CN / en / ja / ko)
     "ui_language": "auto",
+    # 太陽能板有效總額定瓦數 (W)，預設 5×335W URE + 1×300W TSEC (2P3S 串接失配後約 1933W)
+    "pv_array_rated_w": "1933",
 }
 
 def get_db():
@@ -567,19 +571,70 @@ def update_coulomb_soc(
 
 
 INVERTER_RATED_W = 6500.0
+_pv_peak_cache = {"val": 1500.0, "ts": 0.0}
+_pv_rated_cache = {"val": 1933.0, "ts": 0.0}
 
-def calc_power_and_efficiency(batt_v: float, inv_chg_a: int, ctrl_chg_a: int, load_pct: int, pv_v: int, pv_a: float, usable_kwh: float):
-    est_output_w = round(INVERTER_RATED_W * max(0, load_pct) / 100.0, 1)
 
-    pv_in_w = pv_v * pv_a
-    batt_chg_w = batt_v * max(0, ctrl_chg_a)
-    if pv_v > 10 and pv_in_w > 1.0 and batt_chg_w > 0:
-        mppt_eff = round(min(100.0, max(0.0, (batt_chg_w / pv_in_w) * 100.0)), 1)
+def _estimate_mppt_potential_and_eff(pv_v: float, pv_w: float, batt_v: float, soc: float, is_bypass: bool, rated_w: float, p_peak: float, now_dt=None):
+    """依 2P3S 陣列有效額定瓦數、日照高度角與 MPPT 電壓 (Vmp/Voc) 推估當下全力可發電 Wh 及真實 MPPT 效率 (%)。"""
+    import math
+    if now_dt is None:
+        now_dt = datetime.datetime.now()
+    rated_w = max(100.0, min(50000.0, float(rated_w or 1933.0)))
+    p_clear_peak = max(rated_w * 0.83, float(p_peak or 1500.0))
+
+    hour_f = now_dt.hour + now_dt.minute / 60.0
+    if pv_v < 45.0 or hour_f < 5.5 or hour_f > 18.0:
+        est_wh = round(pv_w)
     else:
+        day_pos = max(0.0, min(1.0, (hour_f - 6.0) / 11.0))
+        alt_factor = math.sin(math.pi * day_pos) ** 1.15 if 0.0 < day_pos < 1.0 else 0.0
+        clear_now_w = p_clear_peak * alt_factor
+
+        # 區分「MPPT 限發 (Voc >= 97V 或旁路/滿電)」與「MPPT 全速追點 (Vmp ~82-96V)」
+        is_curtailed = is_bypass or pv_v >= 97.0 or (soc >= 93.0 and pv_w < clear_now_w * 0.75) or (batt_v >= 54.4 and pv_w < clear_now_w * 0.75)
+        if is_curtailed:
+            if pv_v >= 106.0:
+                irr = min(1.0, 0.90 + 0.10 * ((pv_v - 106.0) / 8.0))
+            elif pv_v >= 97.0:
+                irr = 0.72 + 0.18 * ((pv_v - 97.0) / 9.0)
+            elif pv_v >= 75.0:
+                irr = 0.35 + 0.37 * ((pv_v - 75.0) / 22.0)
+            else:
+                irr = 0.05 + 0.30 * ((pv_v - 45.0) / 30.0)
+            est_wh = round(max(pv_w, clear_now_w * irr))
+        else:
+            # MPPT 已將電壓拉至 Vmp 全力抽電，補回約 5% 硬體降壓損耗
+            est_wh = round(pv_w / 0.95)
+
+    # 計算真實 MPPT 充電效率：結合降壓硬體上限 (88%~95.5%) 與實際日照利用率 (pv_w / est_wh)
+    if pv_w <= 5.0 or pv_v < 45.0:
         mppt_eff = 0.0
+    else:
+        # 硬體降壓轉換效率模型：輕載 (<250W) 與高降壓比 (PV > 95V) 略降，上限不超過 95.8%
+        load_pen = max(0.0, (250.0 - pv_w) / 250.0) * 6.5
+        volt_pen = max(0.0, pv_v - 92.0) * 0.08
+        hw_eff_cap = max(86.0, min(95.8, 95.8 - load_pen - volt_pen))
+        util_eff = (pv_w / est_wh) * 100.0 if est_wh > 5.0 else hw_eff_cap
+        mppt_eff = round(min(hw_eff_cap, max(0.0, util_eff)), 1)
+
+    return int(est_wh), mppt_eff
+
+
+def calc_power_and_efficiency(batt_v: float, inv_chg_a: int, ctrl_chg_a: int, load_pct: int, pv_v: int, pv_a: float, usable_kwh: float, soc: float = 80.0, is_bypass: bool = False):
+    est_output_w = round(INVERTER_RATED_W * max(0, load_pct) / 100.0, 1)
+    pv_w = round(batt_v * max(0, ctrl_chg_a), 1)
+    _, mppt_eff = _estimate_mppt_potential_and_eff(
+        pv_v=float(pv_v),
+        pv_w=pv_w,
+        batt_v=batt_v,
+        soc=soc,
+        is_bypass=is_bypass,
+        rated_w=_pv_rated_cache["val"],
+        p_peak=_pv_peak_cache["val"],
+    )
 
     if est_output_w > 1.0 and usable_kwh > 0:
-        # 若太陽能供電充足，淨電池消耗較小；此處以估算輸出負載計算基準剩餘小時數
         est_rem_hours = round(usable_kwh / (est_output_w / 1000.0), 1)
     else:
         est_rem_hours = 0.0
@@ -624,7 +679,7 @@ def parse_vphbq(co_b64):
         grid_chg_pct=grid_chg_pct,
     )
     est_output_w, mppt_eff, est_rem_hours = calc_power_and_efficiency(
-        batt_voltage, inv_chg_a, ctrl_chg_a, raw_load_pct, pv_v, pv_current, usable_kwh
+        batt_voltage, inv_chg_a, ctrl_chg_a, raw_load_pct, pv_v, pv_current, usable_kwh, soc=est_soc, is_bypass=is_bypass
     )
 
     charge_map = {1: "只用市電", 2: "混合充電", 3: "只用太陽能"}
@@ -709,30 +764,75 @@ def store_telemetry(d):
     except Exception as e:
         print("SQLite write error:", e)
 
-def send_rpc_command(ci_b64, source="系統", desc=""):
+_rpc_lock = threading.Lock()
+_rpc_ack_event = threading.Event()
+_rpc_ack_status = None
+_rpc_batch_active = False
+_pending_param_writes = {}
+_pending_param_lock = threading.Lock()
+
+
+def send_rpc_command(ci_b64, source="系統", desc="", wait_ack=False, max_retries=3, ack_timeout=3.5):
+    global last_cmd_sent_ts, _rpc_ack_status
+    if mqtt_client is None:
+        return False
+    attempts = max(1, int(max_retries)) if wait_ack else 1
+    topic = f"dtu/{DTU_ID}/sub/service/dev_rpc"
+    with _rpc_lock:
+        for attempt in range(1, attempts + 1):
+            # 確保相鄰兩筆 RS232/MQTT 指令至少間隔 1.2 秒，避免封包碰撞
+            gap = time.time() - last_cmd_sent_ts
+            if gap < 1.2:
+                time.sleep(1.2 - gap)
+            if wait_ack:
+                _rpc_ack_status = None
+                _rpc_ack_event.clear()
+            req = {
+                "c": 5, "t": rand_str(8), "s": rand_str(9), "i": 503,
+                "b": {"ci": ci_b64, "no": 0, "rs": 0}
+            }
+            payload = b"\x00" + json.dumps(req, separators=(",", ":")).encode("utf-8")
+            mqtt_client.publish(topic, payload, qos=1)
+            last_cmd_sent_ts = time.time()
+            if attempt == 1 and desc:
+                add_log(source, f"下發指令：{desc}")
+            elif attempt > 1 and desc:
+                add_log(source, f"重試第 {attempt} 次：{desc}")
+
+            if not wait_ack:
+                return True
+
+            if _rpc_ack_event.wait(timeout=ack_timeout):
+                if _rpc_ack_status == "ACK":
+                    return True
+                # 收到 NAK，稍等後重試
+                time.sleep(0.8)
+            else:
+                # 逾時未收到 MAPAACK（可能恰逢 RWB1 半雙工 RS232 忙線），自動重試
+                time.sleep(0.5)
+        if desc:
+            add_log(source, f"指令寫入失敗（重試 {attempts} 次未獲逆變器 ACK）：{desc}")
+        return False
+
+
+def request_immediate_poll():
     global last_cmd_sent_ts
     if mqtt_client is None:
         return False
-    topic = f"dtu/{DTU_ID}/sub/service/dev_rpc"
-    req = {
-        "c": 5, "t": rand_str(8), "s": rand_str(9), "i": 503,
-        "b": {"ci": ci_b64, "no": 0, "rs": 0}
-    }
-    payload = b"\x00" + json.dumps(req, separators=(",", ":")).encode("utf-8")
-    mqtt_client.publish(topic, payload, qos=0)
-    last_cmd_sent_ts = time.time()
-    if desc:
-        add_log(source, f"下發指令：{desc}")
-    return True
-
-def request_immediate_poll():
-    if mqtt_client is None:
+    if not _rpc_lock.acquire(timeout=5.0):
         return False
-    topic = f"dtu/{DTU_ID}/sub/service/dev_rpc"
-    req = {"c": 5, "t": rand_str(8), "s": rand_str(9), "i": 501, "b": {}}
-    payload = b"\x00" + json.dumps(req, separators=(",", ":")).encode("utf-8")
-    mqtt_client.publish(topic, payload, qos=0)
-    return True
+    try:
+        gap = time.time() - last_cmd_sent_ts
+        if gap < 0.8:
+            time.sleep(0.8 - gap)
+        topic = f"dtu/{DTU_ID}/sub/service/dev_rpc"
+        req = {"c": 5, "t": rand_str(8), "s": rand_str(9), "i": 501, "b": {}}
+        payload = b"\x00" + json.dumps(req, separators=(",", ":")).encode("utf-8")
+        mqtt_client.publish(topic, payload, qos=0)
+        last_cmd_sent_ts = time.time()
+        return True
+    finally:
+        _rpc_lock.release()
 
 def on_mqtt_connect(client, userdata, flags, reason_code, properties):
     print(f"[MQTT] Connected: {reason_code}")
@@ -764,12 +864,20 @@ def on_mqtt_message(client, userdata, msg):
             try:
                 dec = base64.b64decode(co)
                 if b"MAPAACK" in dec:
+                    global _rpc_ack_status
+                    _rpc_ack_status = "ACK"
+                    _rpc_ack_event.set()
                     with state_lock:
                         latest_data["last_rpc_reply"] = "MAPAACK (寫入成功)"
                         latest_data["last_rpc_time"] = datetime.datetime.now().strftime("%H:%M:%S")
                     add_log("逆變器", "回覆 MAPAACK（模式切換成功）")
-                    # 切換成功後主動抓一次最新狀態
-                    threading.Timer(1.5, request_immediate_poll).start()
+                    # 批次參數寫入時由 API 結束後統一輪詢，避免中途插隊碰撞
+                    if not _rpc_batch_active:
+                        threading.Timer(1.5, request_immediate_poll).start()
+                elif b"NAK" in dec or b"ERR" in dec:
+                    _rpc_ack_status = "NAK"
+                    _rpc_ack_event.set()
+                    add_log("逆變器", f"回覆寫入拒絕 ({dec!r})")
             except Exception:
                 pass
 
@@ -886,6 +994,13 @@ def scheduler_loop():
                 cfg["one_click_until"] = "0"
 
             target_mode, reason = evaluate_schedule(cfg)
+            if target_mode == 1 and cfg.get("smart_supply_enabled", "1") == "1":
+                with state_lock:
+                    _cur_soc = float(latest_data.get("battery_soc", 0) or 0)
+                    _cur_pvv = float(latest_data.get("pv_voltage", 0) or 0)
+                if _cur_soc >= 98.0 and _cur_pvv >= 60.0:
+                    target_mode = 3
+                    reason = "離峰電池已充飽，切回太陽能供電"
             if target_mode in (1, 3):
                 with state_lock:
                     cur_mode = latest_data["charge_mode_code"]
@@ -1198,32 +1313,28 @@ def evaluate_peak_shave(cfg, tou_target_mode=None, tou_reason=""):
 # ================= 智慧供電模式自動切換 ([02] UTI <-> SOL) =================
 smart_supply_runtime = {"state": "disabled", "text": "未啟用"}
 _smart_low_batt_locked = False
-_smart_overload_hits = 0
+_smart_sunset_hits = 0
 _smart_last_switch_ts = 0
-_smart_sol_enter_ts = 0
-_smart_probe_fail_ts = 0
-_smart_last_work_code = 0
 _smart_last_state = None
-_SMART_SOL_WARMUP_SEC = 90
 
 def evaluate_smart_supply(cfg, tou_target_mode=None):
+    """
+    四階段智慧供電邏輯（零頻繁切換、保護 UPS 與電池）：
+      (1) 白天日照（PV >= 60V）：切 SOL（太陽能優先），交由逆變器自動調節太陽能與電池。
+      (2) 太陽下山（PV < 30V 連續 3 次）：切 UTI（市電優先），夜間走市電旁路保留電池電量。
+      (3) 明早日出（PV >= 60V）：低電保護中先維持 UTI 讓太陽能專心回充，電量健康即自動回到 (1) SOL。
+      (4) 離峰時段（排程 tou_target_mode == 1）：未滿電 (<98%) 維持 UTI 由市電充滿，充飽且有日照即回到 (1) SOL。
+    """
     global smart_supply_runtime, last_work_mode_cmd_ts
-    global _smart_low_batt_locked, _smart_overload_hits, _smart_last_switch_ts
-    global _smart_sol_enter_ts, _smart_probe_fail_ts, _smart_last_work_code, _smart_last_state
+    global _smart_low_batt_locked, _smart_sunset_hits, _smart_last_switch_ts, _smart_last_state
 
     if cfg.get("smart_supply_enabled", "1") != "1":
         _smart_low_batt_locked = False
-        _smart_overload_hits = 0
+        _smart_sunset_hits = 0
         smart_supply_runtime = {"state": "disabled", "text": "未啟用（交由逆變器自行切換）"}
         _smart_last_state = "disabled"
         return
 
-    # 若削峰填谷正在主動接管（離峰填谷充電或尖峰削峰放電中），禮讓削峰填谷引擎
-    if tou_target_mode is None:
-        tou_target_mode, _ = evaluate_schedule(cfg)
-    if tou_target_mode == 1:
-        smart_supply_runtime = {"state": "yield_tou", "text": "離峰填谷充電中（維持 UTI 市電優先）"}
-        return
     if cfg.get("peak_shave_enabled", "0") == "1" and peak_shave_runtime.get("state") in ("active", "protected", "valley_fill"):
         smart_supply_runtime = {"state": "yield_peak", "text": "由削峰排程接管中"}
         return
@@ -1239,14 +1350,6 @@ def evaluate_smart_supply(cfg, tou_target_mode=None):
     except ValueError:
         min_soc = 60.0
     try:
-        min_pv_w = float(cfg.get("smart_min_pv_w", "300"))
-    except ValueError:
-        min_pv_w = 300.0
-    try:
-        max_disch_w = float(cfg.get("smart_max_disch_w", "250"))
-    except ValueError:
-        max_disch_w = 250.0
-    try:
         hold_sec = max(60, int(float(cfg.get("smart_hold_sec", "180"))))
     except ValueError:
         hold_sec = 180
@@ -1257,15 +1360,6 @@ def evaluate_smart_supply(cfg, tou_target_mode=None):
     pv_v = float(data.get("pv_voltage", 0) or 0)
     pv_w = float(data.get("pv_power", 0) or 0)
     est_w = float(data.get("est_output_w", 0) or 0)
-    is_bypass = bool(data.get("is_bypass", False))
-    net_disch_w = max(0.0, est_w - pv_w) if (not is_bypass) else 0.0
-
-    # 偵測進入 SOL（含手動切換），給予 MPPT 90 秒拉升暖機期，避免剛切入就因 PV=0W 被踢回 UTI
-    if cur_work_code == 2 and _smart_last_work_code != 2:
-        _smart_sol_enter_ts = now_ts
-        _smart_overload_hits = 0
-    _smart_last_work_code = cur_work_code
-    in_sol_warmup = (cur_work_code == 2) and ((now_ts - _smart_sol_enter_ts) < _SMART_SOL_WARMUP_SEC)
 
     recover_soc = min(92.0, min_soc + 10.0)
     if cur_soc <= min_soc or (cur_v > 10.0 and cur_v <= 48.0):
@@ -1273,72 +1367,56 @@ def evaluate_smart_supply(cfg, tou_target_mode=None):
     elif _smart_low_batt_locked and cur_soc >= recover_soc and cur_v >= 49.0:
         _smart_low_batt_locked = False
 
-    if (not is_bypass) and (not in_sol_warmup) and net_disch_w > max_disch_w:
-        _smart_overload_hits += 1
+    # 日落判斷（PV < 30V 連續 3 次，避開瞬間誤判）
+    if pv_v < 30.0:
+        _smart_sunset_hits += 1
     else:
-        _smart_overload_hits = 0
+        _smart_sunset_hits = 0
 
-    # 電池在 UTI 旁路模式下已滿電／高電量時，MPPT 會自動降載至 0W，需改以開路日照電壓 (Voc >= 80V) 判斷有太陽
-    has_sun_voc = (pv_v >= 80.0)
-    batt_full_or_high = (cur_soc >= 85.0 or cur_v >= 53.0)
-    probe_cooldown = max(hold_sec, 600)
+    if tou_target_mode is None:
+        tou_target_mode, _ = evaluate_schedule(cfg)
 
     target_mode = None
-    if _smart_low_batt_locked:
+    # (4) 離峰時段且電池未滿 98%：維持 UTI 讓市電將電池充滿
+    if tou_target_mode == 1 and cur_soc < 98.0:
+        target_mode = "UTI"
+        new_state = "uti_offpeak_fill"
+        text = f"離峰市電補電中 UTI（目前電量 {cur_soc:.0f}%，充飽後自動回 SOL）"
+    # (2) 太陽下山（PV 電壓降至 <30V 連續 3 次）：切 UTI 市電優先
+    elif _smart_sunset_hits >= 3:
+        target_mode = "UTI"
+        new_state = "uti_sunset"
+        text = f"日落走市電旁路 UTI（PV {pv_v:.0f}V，保留電池電量 {cur_soc:.0f}%）"
+    # (3a) 低電保護中：白天有日照先維持 UTI 讓太陽能專心回充電池
+    elif _smart_low_batt_locked:
         target_mode = "UTI"
         new_state = "uti_low_batt"
-        text = f"市電保護 UTI（電量 {cur_soc:.0f}% / {cur_v:.1f}V，回充至 ≥{recover_soc:.0f}% 再啟用太陽能）"
-    elif in_sol_warmup:
-        rem = int(_SMART_SOL_WARMUP_SEC - (now_ts - _smart_sol_enter_ts))
-        new_state = "sol_warmup"
-        text = f"太陽能啟動暖機中 SOL（PV {pv_v:.0f}V / {pv_w:.0f}W，等待 MPPT 拉升 {rem}s）"
-    elif cur_work_code == 2:
-        # 目前已在 SOL 太陽能供電模式
-        if _smart_overload_hits >= 2:
-            target_mode = "UTI"
-            new_state = "uti_pv_short"
-            _smart_probe_fail_ts = now_ts
-            text = f"太陽能不足改走市電 UTI（PV {pv_w:.0f}W < 負載 {est_w:.0f}W，避免抽乾電池）"
-        elif pv_w < 30.0 and (not has_sun_voc or est_w > 50.0):
-            target_mode = "UTI"
-            new_state = "uti_no_pv"
-            _smart_probe_fail_ts = now_ts
-            text = f"無日照走市電旁路 UTI（保留電池電量 {cur_soc:.0f}%）"
+        if pv_v >= 60.0:
+            text = f"日出太陽能回充中 UTI（PV {pv_v:.0f}V / {pv_w:.0f}W，電量 {cur_soc:.0f}% → 達 {recover_soc:.0f}% 切 SOL）"
         else:
-            new_state = "sol_active"
-            text = f"太陽能供電中 SOL（PV {pv_w:.0f}W / 負載 {est_w:.0f}W，電池 {cur_soc:.0f}%）"
-    else:
-        # 目前在 UTI / SBU，判斷是否應切回 SOL
-        if pv_w >= min_pv_w and pv_w >= (est_w * 0.75):
+            text = f"市電保護 UTI（電量 {cur_soc:.0f}% / {cur_v:.1f}V，回充至 ≥{recover_soc:.0f}% 再啟用太陽能）"
+    # (1) & (3b) PV 電壓升起 (>= 60V) 且電池電量健康：切入／維持 SOL（太陽能優先）
+    elif pv_v >= 60.0:
+        if cur_work_code != 2:
             if (now_ts - _smart_last_switch_ts) >= hold_sec:
                 target_mode = "SOL"
                 new_state = "sol_active"
-                text = f"日照充足啟用太陽能 SOL（PV {pv_w:.0f}W / 負載 {est_w:.0f}W）"
+                text = f"日照升起切換太陽能優先 SOL（PV {pv_v:.0f}V，由逆變器自動調節）"
             else:
                 rem = int(hold_sec - (now_ts - _smart_last_switch_ts))
                 new_state = "uti_cooldown"
-                text = f"市電旁路 UTI（日照已達 {pv_w:.0f}W，防抖動倒數 {rem} 秒後切 SOL）"
-        elif has_sun_voc and batt_full_or_high:
-            # 電池已飽滿且太陽能板開路電壓達 80V+：主動切 SOL 喚醒 MPPT 供電，打破滿電 0W 死結
-            wait_left = max(
-                hold_sec - (now_ts - _smart_last_switch_ts),
-                probe_cooldown - (now_ts - _smart_probe_fail_ts),
-            )
-            if wait_left <= 0:
-                target_mode = "SOL"
-                new_state = "sol_active"
-                text = f"日照電壓充足啟用太陽能 SOL（PV {pv_v:.0f}V、電池 {cur_soc:.0f}% 已飽，喚醒 MPPT 供電）"
-            else:
-                new_state = "uti_cooldown"
-                text = f"市電旁路 UTI（PV {pv_v:.0f}V 有日照，冷卻倒數 {int(wait_left)} 秒後喚醒 SOL）"
-        elif pv_w < 30.0:
-            target_mode = "UTI"
-            new_state = "uti_no_pv"
-            text = f"無日照走市電旁路 UTI（保留電池電量 {cur_soc:.0f}%）"
+                text = f"市電旁路 UTI（PV {pv_v:.0f}V 已升起，冷卻倒數 {rem} 秒後切 SOL）"
         else:
-            target_mode = "UTI"
-            new_state = "uti_pv_charge"
-            text = f"市電供電＋太陽能充電 UTI（PV {pv_w:.0f}W 尚低於負載 {est_w:.0f}W，不抽電池）"
+            new_state = "sol_active"
+            text = f"太陽能優先運行中 SOL（PV {pv_v:.0f}V / {pv_w:.0f}W，負載 {est_w:.0f}W，電池 {cur_soc:.0f}%）"
+    else:
+        # 晨昏遲滯帶 (30V <= PV < 60V)：維持現行模式，避免晨昏反覆切換
+        if cur_work_code == 2:
+            new_state = "sol_twilight"
+            text = f"晨昏過渡維持 SOL（PV {pv_v:.0f}V，低於 30V 將自動切市電 UTI）"
+        else:
+            new_state = "uti_twilight"
+            text = f"晨昏過渡維持 UTI（PV {pv_v:.0f}V，升至 60V 以上自動啟用太陽能）"
 
     smart_supply_runtime = {"state": new_state, "text": text}
 
@@ -1350,7 +1428,6 @@ def evaluate_smart_supply(cfg, tou_target_mode=None):
         send_rpc_command(CMD_MODE_SOL, source="智慧供電", desc=f"切換太陽能優先 (SOL)｜{text}")
         last_work_mode_cmd_ts = now_ts
         _smart_last_switch_ts = now_ts
-        _smart_sol_enter_ts = now_ts
 
     if _smart_last_state != new_state:
         prev = _smart_last_state
@@ -1841,12 +1918,65 @@ def api_tou_stats():
         "sessions": list(reversed(sessions)),
     })
 
+def compute_today_pv_and_potential(data: dict, cfg: dict = None):
+    """計算今日實際太陽能總發電量 (kWh)、當下全力可發電量 (Wh) 與真實 MPPT 效率 (%)。"""
+    now_dt = datetime.datetime.now()
+    midnight_ts = int(now_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    now_ts = time.time()
+
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT ts, pv_power FROM telemetry WHERE ts >= ? ORDER BY ts ASC",
+        (midnight_ts,)
+    ).fetchall()
+    if now_ts - _pv_peak_cache["ts"] > 600:
+        row_max = conn.execute("SELECT MAX(pv_power) FROM telemetry").fetchone()
+        max_w = float(row_max[0] or 0.0) if row_max else 0.0
+        _pv_peak_cache["val"] = max(1500.0, max_w)
+        _pv_peak_cache["ts"] = now_ts
+    conn.close()
+
+    today_kwh = 0.0
+    prev_ts = None
+    for r in rows:
+        ts = int(r["ts"])
+        pvw = float(r["pv_power"] or 0.0)
+        if prev_ts is not None:
+            dt = ts - prev_ts
+            if 0 < dt <= 300 and pvw > 5.0:
+                today_kwh += pvw * (dt / 3600000.0)
+        prev_ts = ts
+
+    try:
+        rated_w = float((cfg or {}).get("pv_array_rated_w", "1933") or 1933.0)
+    except ValueError:
+        rated_w = 1933.0
+    _pv_rated_cache["val"] = max(100.0, min(50000.0, rated_w))
+    _pv_rated_cache["ts"] = now_ts
+
+    est_wh, mppt_eff = _estimate_mppt_potential_and_eff(
+        pv_v=float(data.get("pv_voltage", 0) or 0),
+        pv_w=float(data.get("pv_power", 0) or 0),
+        batt_v=float(data.get("battery_voltage", 0) or 0),
+        soc=float(data.get("battery_soc", 0) or 0),
+        is_bypass=bool(data.get("is_bypass", False)),
+        rated_w=_pv_rated_cache["val"],
+        p_peak=_pv_peak_cache["val"],
+        now_dt=now_dt,
+    )
+    return round(today_kwh, 2), est_wh, mppt_eff
+
+
 @app.route("/api/status")
 @login_required
 def api_status():
     cfg = get_all_settings()
     with state_lock:
         data = dict(latest_data)
+    today_pv_kwh, est_potential_pv_wh, live_mppt_eff = compute_today_pv_and_potential(data, cfg)
+    data["today_pv_kwh"] = today_pv_kwh
+    data["est_potential_pv_wh"] = est_potential_pv_wh
+    data["mppt_eff"] = live_mppt_eff
     alerts = evaluate_alerts(data, cfg)
     target_mode, sched_reason = evaluate_schedule(cfg)
     conn = get_db()
@@ -2281,6 +2411,18 @@ def sync_inverter_params_from_raw(raw_input):
             updates["low_batt_alarm_volt"] = f"{raw[82] / 10.0:.1f}"
 
     if updates:
+        now_t = time.time()
+        with _pending_param_lock:
+            for k in list(updates.keys()):
+                pend = _pending_param_writes.get(k)
+                if pend:
+                    exp_val, exp_ts = pend
+                    if updates[k] == exp_val or now_t >= exp_ts:
+                        _pending_param_writes.pop(k, None)
+                    else:
+                        # 忽略 RWB1 寫入後尚未刷新快取所回報的舊值，避免覆蓋剛獲 MAPAACK 的新設定
+                        updates.pop(k, None)
+    if updates:
         try:
             conn = get_db()
             conn.execute("CREATE TABLE IF NOT EXISTS inverter_params (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -2337,42 +2479,88 @@ def api_inverter_params():
         return jsonify({"ok": True, "message": "已恢復預設參數並下發指令", "params": dict(DEFAULT_INVERTER_PARAMS)})
 
     cur_params = get_inverter_params()
-    changed = {}
-    conn = get_db()
+    target_changes = {}
+    # 若前端僅傳送異動欄位（<= 8 項），一律強制下發以支援失敗後重試；否則與現值比對
+    force_dispatch = len(updates) <= 8
     for k, v in updates.items():
         if k in DEFAULT_INVERTER_PARAMS:
             val_str = str(v).strip()
-            conn.execute("INSERT OR REPLACE INTO inverter_params (key, value) VALUES (?, ?)", (k, val_str))
-            if cur_params.get(k) != val_str:
-                changed[k] = val_str
-    conn.commit()
-    conn.close()
+            if force_dispatch or cur_params.get(k) != val_str:
+                target_changes[k] = val_str
 
-    # 對所有已支援 CSIPAM 協議的參數 ([00]~[10]) 逐一下發控制指令至逆變器
+    # 逐一下發 CSIPAM 控制指令，並等待逆變器回覆 MAPAACK（未收到自動重試最多 3 次）
+    global _rpc_batch_active
     dispatched = []
+    failed = []
     errors = []
     other_changed = {}
-    for k, val_str in changed.items():
-        if k in CSIPAM_PARAM_SPECS:
-            ci_b64, desc = encode_csipam_param(k, val_str)
-            if ci_b64:
-                if dispatched:
-                    time.sleep(0.6)
-                send_rpc_command(ci_b64, source=user, desc=f"參數設定：{desc}")
-                dispatched.append(desc)
-            elif desc:
-                errors.append(desc)
-        else:
-            other_changed[k] = val_str
+    confirmed_db_updates = {}
+
+    _rpc_batch_active = True
+    try:
+        for k, val_str in target_changes.items():
+            if k in CSIPAM_PARAM_SPECS:
+                ci_b64, desc = encode_csipam_param(k, val_str)
+                if ci_b64:
+                    ok_ack = send_rpc_command(
+                        ci_b64,
+                        source=user,
+                        desc=f"參數設定：{desc}",
+                        wait_ack=True,
+                        max_retries=3,
+                        ack_timeout=3.5,
+                    )
+                    if ok_ack:
+                        dispatched.append(desc)
+                        confirmed_db_updates[k] = val_str
+                    else:
+                        failed.append(desc)
+                elif desc:
+                    errors.append(desc)
+            else:
+                other_changed[k] = val_str
+                confirmed_db_updates[k] = val_str
+    finally:
+        _rpc_batch_active = False
+
+    if confirmed_db_updates:
+        exp_ts = time.time() + 25.0
+        with _pending_param_lock:
+            for k, val_str in confirmed_db_updates.items():
+                _pending_param_writes[k] = (val_str, exp_ts)
+        conn = get_db()
+        for k, val_str in confirmed_db_updates.items():
+            conn.execute("INSERT OR REPLACE INTO inverter_params (key, value) VALUES (?, ?)", (k, val_str))
+        conn.commit()
+        conn.close()
+
+    if dispatched:
+        # 全部寫入獲 ACK 後，等 1.5 秒讓 RWB1 刷新快取再主動輪詢一次
+        with state_lock:
+            prev_ts = latest_data.get("timestamp", 0)
+        time.sleep(1.5)
+        request_immediate_poll()
+        deadline = time.time() + 3.5
+        while time.time() < deadline:
+            time.sleep(0.25)
+            with state_lock:
+                if latest_data.get("timestamp", 0) > prev_ts:
+                    break
 
     if other_changed:
         summary = ", ".join(f"{k}={v}" for k, v in list(other_changed.items())[:5])
         add_log(user, f"更新本機參數紀錄：{summary}")
 
     if errors:
-        return jsonify({"ok": False, "error": "；".join(errors), "dispatched": dispatched, "params": get_inverter_params()}), 400
+        return jsonify({"ok": False, "error": "；".join(errors), "dispatched": dispatched, "failed": failed, "params": get_inverter_params()}), 400
 
-    msg = f"已下發指令至逆變器（{'、'.join(dispatched)}），約 5~10 秒同步回報" if dispatched else "參數已儲存"
+    if failed:
+        err_msg = f"以下參數重試 3 次仍未獲逆變器確認：{'、'.join(failed)}"
+        if dispatched:
+            err_msg += f"（已成功：{'、'.join(dispatched)}）"
+        return jsonify({"ok": False, "error": err_msg, "dispatched": dispatched, "failed": failed, "params": get_inverter_params()}), 502
+
+    msg = f"✅ 逆變器已確認寫入（{'、'.join(dispatched)}）" if dispatched else "參數已儲存"
     return jsonify({"ok": True, "message": msg, "dispatched": dispatched, "params": get_inverter_params()})
 
 @app.route("/api/change_password", methods=["POST"])

@@ -115,7 +115,15 @@ python3 -c "import secrets; print(secrets.token_hex(16))" > .widget_token
 chmod 600 .widget_token
 ```
 
-### 5. Configure Mosquitto & Local DNS Redirect
+### 5. RWB1 DTU Setup, Mosquitto & Local DNS Hijacking
+
+#### 5.1 RWB1 Wi-Fi DTU Hardware & Wi-Fi Provisioning
+1. **Wiring**: Connect the RWB1 Wi-Fi DTU to the inverter's RS232 / COM port and power it on (keep inverter `[20 BAU]` baud rate at factory default `2400`).
+2. **Connect to 2.4 GHz Wi-Fi**:
+   - Provision the RWB1 onto your local **2.4 GHz Wi-Fi** network using the vendor app (or AP provisioning mode via reset button).
+   - Assign a **DHCP Static Lease** on your router for the RWB1 (e.g. `192.168.1.100`) so you can restrict firewall port `1883` strictly to this IP.
+
+#### 5.2 Configure Local Mosquitto MQTT Broker
 
 > ⚠️ **Mosquitto 2.x Note**: Newer distributions default to localhost-only with anonymous access disabled. Bind strictly to `127.0.0.1` and your LAN IPv4 so RWB1 can connect without exposing port `1883` to the internet or public IPv6.
 
@@ -127,13 +135,33 @@ listener 1883 <YOUR_LAN_IPV4>
 allow_anonymous true
 ```
 
-Restart Mosquitto, point the RWB1 MQTT domain to `<YOUR_LAN_IPV4>` in your router/DNS, and verify incoming topics:
+Enable and restart Mosquitto (optionally restrict firewall access to the RWB1 IP):
 
 ```bash
 sudo systemctl enable --now mosquitto
 sudo systemctl restart mosquitto
-mosquitto_sub -h 127.0.0.1 -t '#' -v
+# Optional UFW rule on Ubuntu/Debian
+sudo ufw allow from <RWB1_STATIC_LAN_IP> to any port 1883 proto tcp
 ```
+
+#### 5.3 Local DNS Hijacking (Redirect RWB1 MQTT to Local Host)
+1. **Identify the RWB1 Cloud MQTT Domain**:
+   - Open your router / local DNS query log (AdGuard Home, Pi-hole, or OpenWrt `dnsmasq`) and filter by `<RWB1_STATIC_LAN_IP>` to see the exact MQTT hostname the DTU resolves on boot (`<RWB1_CLOUD_MQTT_DOMAIN>`).
+2. **Add a Local DNS Rewrite Rule** (pick your DNS server):
+   - **AdGuard Home**: `Filters → DNS rewrites → Add DNS rewrite`: Domain = `<RWB1_CLOUD_MQTT_DOMAIN>`, Answer = `<YOUR_LAN_IPV4>`.
+   - **Pi-hole**: `Local DNS → DNS Records`: Domain = `<RWB1_CLOUD_MQTT_DOMAIN>`, IP = `<YOUR_LAN_IPV4>`.
+   - **OpenWrt / dnsmasq**: Add to `/etc/dnsmasq.conf` (or LuCI → DHCP and DNS → Addresses):
+     ```conf
+     address=/<RWB1_CLOUD_MQTT_DOMAIN>/<YOUR_LAN_IPV4>
+     ```
+     Then restart: `/etc/init.d/dnsmasq restart`.
+   - **MikroTik / UniFi / Other Routers**: Create a Static DNS entry mapping `<RWB1_CLOUD_MQTT_DOMAIN>` → `<YOUR_LAN_IPV4>`.
+3. **Power-Cycle RWB1 & Verify Incoming Telemetry**:
+   - Unplug and reconnect the RWB1 so it re-resolves DNS, then run:
+     ```bash
+     mosquitto_sub -h 127.0.0.1 -t '#' -v
+     ```
+   - Within 10–60 seconds you should see packets on `dtu/<20_DIGIT_DTU_ID>/pub/event/dev_event_post`. Copy that 20-digit ID into `dtu_id` in `config.json`.
 
 ### 6. Run as a systemd Service (Linux)
 
