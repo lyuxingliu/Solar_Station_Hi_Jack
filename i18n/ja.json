@@ -100,7 +100,7 @@
   "metric.battery_voltage": "蓄電池電圧",
   "metric.battery_soc": "蓄電池残量 (SOC)",
   "metric.usable_kwh": "利用可能電力量 (50%DoD)",
-  "metric.inv_charge_current": "系統充電電流",
+  "metric.inv_charge_current": "系統入力電流",
   "metric.ctrl_charge_current": "PV充電電流",
   "metric.load_percent": "負荷率",
   "metric.inv_temp": "インバーター温度",

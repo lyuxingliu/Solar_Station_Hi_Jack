@@ -100,7 +100,7 @@
   "metric.battery_voltage": "Battery Voltage",
   "metric.battery_soc": "Battery SOC",
   "metric.usable_kwh": "Usable Energy (50%DoD)",
-  "metric.inv_charge_current": "Grid Charge Current",
+  "metric.inv_charge_current": "AC Grid Input Current",
   "metric.ctrl_charge_current": "Solar Charge Current",
   "metric.load_percent": "Load Percent",
   "metric.inv_temp": "Inverter Temp",

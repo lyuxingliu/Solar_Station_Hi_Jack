@@ -100,7 +100,7 @@
   "metric.battery_voltage": "电池电压",
   "metric.battery_soc": "电池电量 (SOC)",
   "metric.usable_kwh": "可用剩余电量 (50%DoD)",
-  "metric.inv_charge_current": "市电充电电流",
+  "metric.inv_charge_current": "市电输入电流",
   "metric.ctrl_charge_current": "光伏充电电流",
   "metric.load_percent": "负载百分比",
   "metric.inv_temp": "逆变器温度",

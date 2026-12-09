@@ -100,7 +100,7 @@
   "metric.battery_voltage": "배터리 전압",
   "metric.battery_soc": "배터리 잔량 (SOC)",
   "metric.usable_kwh": "사용 가능 전력량 (50%DoD)",
-  "metric.inv_charge_current": "상용 충전 전류",
+  "metric.inv_charge_current": "상용 입력 전류",
   "metric.ctrl_charge_current": "태양광 충전 전류",
   "metric.load_percent": "부하율",
   "metric.inv_temp": "인버터 온도",
