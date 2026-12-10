@@ -2811,15 +2811,19 @@ if "_orig_parse_vphbq" not in globals() and "parse_vphbq" in globals():
             est_grid_input_a = 0.0
 
             if is_byp and in_v > 80 and out_v > 80:
-                is_grid_chg_active = (chg_code in (1, 2)) and (batt_v >= 51.8) and (inv_a >= 10.0)
+                is_grid_chg_active = (chg_code in (1, 2)) and (batt_v >= 52.5) and (inv_a >= 4.0)
                 if is_grid_chg_active:
                     # 依實測校準（[04 ACP] 10% ≈ 25.5A DC、20% ≈ 40.6A DC）分離市電充電直流電流與旁路負載電流
+                    # 恆壓尾段充電電流衰減至 4~10A 時平滑銜接，避免跌破門檻突然把充電電流全部倒回家庭負載
                     try:
                         acp_pct = float(get_inverter_params().get("grid_charge_current_pct", "10") or 10.0)
                     except Exception:
                         acp_pct = 10.0
                     cap_dc_a = max(10.0, min(80.0, 10.4 + 1.51 * acp_pct))
-                    grid_chg_dc_a = round(min(cap_dc_a, max(0.0, inv_a - 6.0)), 1)
+                    if inv_a >= 10.0:
+                        grid_chg_dc_a = round(min(cap_dc_a, max(0.0, inv_a - 6.0)), 1)
+                    else:
+                        grid_chg_dc_a = round(max(1.0, inv_a * 0.40), 1)
                     grid_chg_dc_w = round(grid_chg_dc_a * batt_v, 1)
                     est_bypass_load_a = round(max(0.0, (inv_a - grid_chg_dc_a) + 2.2), 1)
                     d['est_output_w'] = round(est_bypass_load_a * out_v, 1)
