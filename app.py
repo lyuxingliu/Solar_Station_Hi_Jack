@@ -3877,10 +3877,76 @@ def _set_weather_state(source, source_label, temp_c, humidity, rain_rate_mm, rai
             weather_state["last_station_ts"] = now_ts
 
 
+_sun_times_cache = {"key": None, "sunrise": "--:--", "sunset": "--:--"}
+
+
+def _calc_sunrise_sunset(lat, lon, now_dt=None):
+    """以 NOAA 太陽位置公式計算指定經緯度當日日出／日落時間（本機時區 HH:MM，免連網、誤差約 ±1 分鐘）。"""
+    import math
+    if now_dt is None:
+        now_dt = datetime.datetime.now().astimezone()
+    elif now_dt.tzinfo is None:
+        now_dt = now_dt.astimezone()
+    try:
+        lat_f = max(-89.0, min(89.0, float(lat or 24.15)))
+        lon_f = max(-180.0, min(180.0, float(lon or 120.67)))
+    except ValueError:
+        lat_f, lon_f = 24.15, 120.67
+    tz_off_h = (now_dt.utcoffset().total_seconds() / 3600.0) if now_dt.utcoffset() else 8.0
+    cache_key = (now_dt.strftime("%Y-%m-%d"), round(lat_f, 3), round(lon_f, 3), round(tz_off_h, 2))
+    if _sun_times_cache["key"] == cache_key:
+        return _sun_times_cache["sunrise"], _sun_times_cache["sunset"]
+
+    doy = now_dt.timetuple().tm_yday
+    gamma = 2.0 * math.pi / 365.0 * (doy - 1)
+    eqtime = 229.18 * (
+        0.000075
+        + 0.001868 * math.cos(gamma)
+        - 0.032077 * math.sin(gamma)
+        - 0.014615 * math.cos(2 * gamma)
+        - 0.040849 * math.sin(2 * gamma)
+    )
+    decl = (
+        0.006918
+        - 0.399912 * math.cos(gamma)
+        + 0.070257 * math.sin(gamma)
+        - 0.006758 * math.cos(2 * gamma)
+        + 0.000907 * math.sin(2 * gamma)
+        - 0.002697 * math.cos(3 * gamma)
+        + 0.00148 * math.sin(3 * gamma)
+    )
+    lat_r = math.radians(lat_f)
+    zenith_r = math.radians(90.833)
+    cos_ha = (math.cos(zenith_r) / (math.cos(lat_r) * math.cos(decl))) - (math.tan(lat_r) * math.tan(decl))
+    if cos_ha > 1.0 or cos_ha < -1.0:
+        sr, ss = "--:--", "--:--"
+    else:
+        ha_deg = math.degrees(math.acos(cos_ha))
+        solar_noon_min = 720.0 - 4.0 * lon_f - eqtime + tz_off_h * 60.0
+        sr_min = solar_noon_min - ha_deg * 4.0
+        ss_min = solar_noon_min + ha_deg * 4.0
+
+        def _fmt_min(m):
+            m_int = int(round(m)) % 1440
+            return f"{m_int // 60:02d}:{m_int % 60:02d}"
+
+        sr, ss = _fmt_min(sr_min), _fmt_min(ss_min)
+
+    _sun_times_cache.update({"key": cache_key, "sunrise": sr, "sunset": ss})
+    return sr, ss
+
+
 def get_weather_snapshot():
     with weather_lock:
         snap = dict(weather_state)
     snap["lan_push_ip"] = _detect_lan_ipv4()
+    try:
+        cfg = get_all_settings()
+        sr, ss = _calc_sunrise_sunset(cfg.get("weather_lat", "24.15"), cfg.get("weather_lon", "120.67"))
+    except Exception:
+        sr, ss = "--:--", "--:--"
+    snap["sunrise"] = sr
+    snap["sunset"] = ss
     return snap
 
 

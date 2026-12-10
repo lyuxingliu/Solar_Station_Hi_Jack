@@ -357,5 +357,6 @@
   "wx.type_mqtt": "MQTT 기상 구독 (WeeWX / JSON)",
   "wx.mqtt_topic": "MQTT 기상 토픽 (WeeWX 기본 weather/loop)",
   "sys.dtu_ip": "RWB1 수집기 LAN IP (선택, 연결 진단용)",
-  "sys.dtu_ping": "📡 수집기 연결 테스트"
+  "sys.dtu_ping": "📡 수집기 연결 테스트",
+  "wx.sun_times": "일출 / 일몰"
 }

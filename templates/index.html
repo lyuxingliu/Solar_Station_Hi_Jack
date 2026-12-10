@@ -352,6 +352,10 @@ body.light-mode #peakShavePanel input[type="time"],
         <div class="label" data-i18n="wx.solar_rad">太陽輻射（發電推估依據）</div>
         <div class="val" id="wxSolarRad" style="font-size:1.25rem;color:#fbbf24;">-- W/m²</div>
       </div>
+      <div class="card" style="padding:10px 12px;">
+        <div class="label" data-i18n="wx.sun_times">日出 / 日落</div>
+        <div class="val" id="wxSunTimes" style="font-size:1.1rem;">🌅 --:-- / 🌇 --:--</div>
+      </div>
     </div>
   </div>
 
@@ -2733,6 +2737,7 @@ function applyWeatherToDOM(w) {
   const humEl = document.getElementById("wxHum");
   const rainEl = document.getElementById("wxRain");
   const radEl = document.getElementById("wxSolarRad");
+  const sunEl = document.getElementById("wxSunTimes");
   const lanIpEl = document.getElementById("wxLanIpCode");
   if (lanIpEl && w.lan_push_ip) lanIpEl.textContent = w.lan_push_ip;
   if (iconEl) iconEl.textContent = w.condition_icon || "🌤️";
@@ -2747,6 +2752,7 @@ function applyWeatherToDOM(w) {
     rainEl.textContent = `${rd} mm (${rr}/h)`;
   }
   if (radEl) radEl.textContent = (w.solar_radiation !== null && w.solar_radiation !== undefined) ? `${Number(w.solar_radiation).toFixed(0)} W/m²` : "-- W/m²";
+  if (sunEl) sunEl.textContent = `🌅 ${w.sunrise || "--:--"} / 🌇 ${w.sunset || "--:--"}`;
 }
 
 async function saveWeatherSettings() {
