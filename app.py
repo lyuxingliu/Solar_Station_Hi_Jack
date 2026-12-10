@@ -191,7 +191,7 @@ def _security_rate_limit():
         if _record_rate_hit(f"auth:{ip}", limit=10, window=300):
             return jsonify({"ok": False, "error": "嘗試次數過多，請 5 分鐘後再試"}), 429
 
-    if request.method in ("POST", "PUT", "DELETE", "PATCH"):
+    if request.method in ("POST", "PUT", "DELETE", "PATCH") and request.path != "/api/weather/push":
         if not _is_same_origin():
             return jsonify({"ok": False, "error": "跨來源請求已遭拒絕"}), 403
         # 所有已登入狀態的寫入操作皆強制驗證 CSRF Token；登入與忘記密碼若已建立 session 亦驗證
@@ -339,6 +339,12 @@ DEFAULT_SETTINGS = {
     "surplus_mqtt_topic": "cmnd/solar_surplus/POWER",
     "surplus_payload_on": "ON",
     "surplus_payload_off": "OFF",
+    # 氣象站與開放氣象 API 整合（auto / misol / davis / open_meteo）
+    "weather_station_type": "auto",
+    "weather_station_ip": "",
+    "weather_push_port": "8081",
+    "weather_lat": "24.15",
+    "weather_lon": "120.67",
 }
 
 def get_db():
@@ -650,8 +656,8 @@ _pv_peak_cache = {"val": 1500.0, "ts": 0.0}
 _pv_rated_cache = {"val": 1933.0, "ts": 0.0}
 
 
-def _estimate_mppt_potential_and_eff(pv_v: float, pv_w: float, batt_v: float, soc: float, is_bypass: bool, rated_w: float, p_peak: float, now_dt=None):
-    """依 2P3S 陣列有效額定瓦數、日照高度角與 MPPT 電壓 (Vmp/Voc) 推估當下全力可發電 Wh 及真實 MPPT 效率 (%)。"""
+def _estimate_mppt_potential_and_eff(pv_v: float, pv_w: float, batt_v: float, soc: float, is_bypass: bool, rated_w: float, p_peak: float, now_dt=None, solar_rad_wm2=None, air_temp_c=None):
+    """依氣象站／Open-Meteo 太陽輻射 (W/m²) 或 2P3S 陣列 Vmp/Voc 模型推估當下全力可發電 Wh 及真實 MPPT 效率 (%)。"""
     import math
     if now_dt is None:
         now_dt = datetime.datetime.now()
@@ -661,6 +667,17 @@ def _estimate_mppt_potential_and_eff(pv_v: float, pv_w: float, batt_v: float, so
     hour_f = now_dt.hour + now_dt.minute / 60.0
     if pv_v < 45.0 or hour_f < 5.5 or hour_f > 18.0:
         est_wh = round(pv_w)
+    elif solar_rad_wm2 is not None and float(solar_rad_wm2) >= 0.0:
+        g_rad = float(solar_rad_wm2)
+        if g_rad <= 5.0:
+            est_wh = round(pv_w)
+        else:
+            t_air = float(air_temp_c) if air_temp_c is not None else 25.0
+            t_cell = t_air + 0.028 * g_rad
+            k_temp = max(0.78, min(1.06, 1.0 - 0.0038 * (t_cell - 25.0)))
+            k_loss = 0.92
+            rad_est_w = rated_w * (g_rad / 1000.0) * k_temp * k_loss
+            est_wh = round(max((pv_w / 0.95) if pv_w > 5.0 else 0.0, rad_est_w))
     else:
         day_pos = max(0.0, min(1.0, (hour_f - 6.0) / 11.0))
         alt_factor = math.sin(math.pi * day_pos) ** 1.15 if 0.0 < day_pos < 1.0 else 0.0
@@ -1128,6 +1145,11 @@ def scheduler_loop():
                 maybe_run_daily_backup()
             except Exception as e:
                 print("Auto backup error:", e)
+
+            try:
+                update_weather(cfg, force=False)
+            except Exception as e:
+                print("Weather update error:", e)
         except Exception as e:
             print("Scheduler error:", e)
         time.sleep(20)
@@ -2056,6 +2078,10 @@ def compute_today_pv_and_potential(data: dict, cfg: dict = None):
     _pv_rated_cache["val"] = max(100.0, min(50000.0, rated_w))
     _pv_rated_cache["ts"] = now_ts
 
+    w_snap = get_weather_snapshot() if "get_weather_snapshot" in globals() else {}
+    w_rad = w_snap.get("solar_radiation") if (w_snap.get("ok") and (now_ts - int(w_snap.get("updated_ts", 0))) < 3600) else None
+    w_temp = w_snap.get("temp_c") if w_snap.get("ok") else None
+
     est_wh, mppt_eff = _estimate_mppt_potential_and_eff(
         pv_v=float(data.get("pv_voltage", 0) or 0),
         pv_w=float(data.get("pv_power", 0) or 0),
@@ -2065,6 +2091,8 @@ def compute_today_pv_and_potential(data: dict, cfg: dict = None):
         rated_w=_pv_rated_cache["val"],
         p_peak=_pv_peak_cache["val"],
         now_dt=now_dt,
+        solar_rad_wm2=w_rad,
+        air_temp_c=w_temp,
     )
     return round(today_kwh, 2), est_wh, mppt_eff
 
@@ -2090,6 +2118,7 @@ def api_status():
         "peak_shave": peak_shave_runtime,
         "smart_supply": smart_supply_runtime,
         "surplus": surplus_runtime,
+        "weather": get_weather_snapshot(),
         "ok": True,
         "data": data,
         "alerts": alerts,
@@ -2253,6 +2282,26 @@ def api_settings():
             if k in ("ha_discovery_prefix", "ha_state_topic", "surplus_mqtt_topic") and val_str:
                 if not _is_safe_mqtt_topic(val_str):
                     return jsonify({"ok": False, "error": f"MQTT 主題格式無效 ({k})，僅允許英數、_、-、/"}), 400
+            if k == "weather_station_type" and val_str not in ("auto", "misol", "davis", "open_meteo"):
+                return jsonify({"ok": False, "error": "不支援的氣象站類型"}), 400
+            if k == "weather_station_ip" and val_str:
+                ok_wip, wip_err = _validate_lan_station_ip(val_str)
+                if not ok_wip:
+                    return jsonify({"ok": False, "error": wip_err}), 400
+            if k == "weather_lat" and val_str:
+                try:
+                    lat_v = float(val_str)
+                    if not (-90.0 <= lat_v <= 90.0):
+                        raise ValueError()
+                except ValueError:
+                    return jsonify({"ok": False, "error": "緯度必須介於 -90 ~ 90"}), 400
+            if k == "weather_lon" and val_str:
+                try:
+                    lon_v = float(val_str)
+                    if not (-180.0 <= lon_v <= 180.0):
+                        raise ValueError()
+                except ValueError:
+                    return jsonify({"ok": False, "error": "經度必須介於 -180 ~ 180"}), 400
             updates[k] = val_str
     if updates:
         save_settings(updates)
@@ -2264,6 +2313,8 @@ def api_settings():
             publish_ha_discovery(new_cfg, force=True)
         if any(k.startswith("surplus_") for k in updates):
             evaluate_pv_surplus(new_cfg)
+        if any(k.startswith("weather_") for k in updates):
+            threading.Thread(target=update_weather, args=(new_cfg, True), daemon=True).start()
 
     if "user_email" in payload and payload["user_email"].strip():
         conn = get_db()
@@ -3636,12 +3687,503 @@ def api_backups_download(filename):
     return send_file(full_path, as_attachment=True, download_name=filename, mimetype="application/gzip")
 
 
+# ================= 氣象站整合（Misol / Davis）與 Open-Meteo 開放氣象 API =================
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+weather_lock = threading.Lock()
+weather_state = {
+    "ok": False,
+    "source": "",
+    "source_label": "尚未取得",
+    "is_fallback": False,
+    "condition": "--",
+    "condition_icon": "🌤️",
+    "temp_c": None,
+    "humidity": None,
+    "rain_rate_mm": 0.0,
+    "rain_daily_mm": 0.0,
+    "solar_radiation": None,
+    "uv": None,
+    "updated_ts": 0,
+    "updated_str": "--",
+    "last_station_ts": 0,
+    "last_error": "",
+}
+_weather_last_pull_ts = 0.0
+_weather_last_om_ts = 0.0
+
+WMO_WEATHER_MAP = {
+    0: ("☀️", "晴朗"),
+    1: ("🌤️", "晴時多雲"),
+    2: ("⛅", "多雲"),
+    3: ("☁️", "陰天"),
+    45: ("🌫️", "起霧"),
+    48: ("🌫️", "霧淞"),
+    51: ("🌦️", "毛毛雨"),
+    53: ("🌦️", "細雨"),
+    55: ("🌧️", "濃細雨"),
+    61: ("🌧️", "小雨"),
+    63: ("🌧️", "中雨"),
+    65: ("🌧️", "大雨"),
+    80: ("🌦️", "短暫陣雨"),
+    81: ("🌧️", "陣雨"),
+    82: ("⛈️", "大陣雨"),
+    95: ("⛈️", "雷陣雨"),
+    96: ("⛈️", "雷雨夾冰雹"),
+    99: ("⛈️", "強雷雨"),
+}
+
+
+def _validate_lan_station_ip(ip_str):
+    s = str(ip_str or "").strip()
+    try:
+        ip_obj = ipaddress.ip_address(s)
+    except ValueError:
+        return False, "氣象站 IP 格式無效，請輸入正確的區網 IPv4 位址"
+    if ip_obj.version != 4 or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+        return False, "氣象站 IP 必須為有效的區網 IPv4 位址（不可指向本機或保留位址）"
+    return True, ""
+
+
+def _detect_lan_ipv4():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.168.1.1", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+def _infer_condition_from_sensors(rain_rate_mm, solar_rad_wm2, now_dt=None):
+    if now_dt is None:
+        now_dt = datetime.datetime.now()
+    rr = float(rain_rate_mm or 0.0)
+    if rr >= 5.0:
+        return "⛈️", "大雨"
+    if rr >= 1.0:
+        return "🌧️", "中雨"
+    if rr > 0.05:
+        return "🌦️", "小雨"
+    hour_f = now_dt.hour + now_dt.minute / 60.0
+    if hour_f < 5.5 or hour_f > 18.5:
+        return "🌙", "夜間無雨"
+    if solar_rad_wm2 is None:
+        return "🌤️", "多雲時晴"
+    g = float(solar_rad_wm2)
+    if g >= 550.0:
+        return "☀️", "晴朗強日照"
+    if g >= 250.0:
+        return "🌤️", "晴時多雲"
+    if g >= 80.0:
+        return "⛅", "多雲"
+    return "☁️", "陰天"
+
+
+def _set_weather_state(source, source_label, temp_c, humidity, rain_rate_mm, rain_daily_mm, solar_rad, uv=None, cond_icon=None, cond_text=None, is_fallback=False, is_local_station=False):
+    now_ts = int(time.time())
+    if not cond_icon or not cond_text:
+        cond_icon, cond_text = _infer_condition_from_sensors(rain_rate_mm, solar_rad)
+    with weather_lock:
+        weather_state.update({
+            "ok": True,
+            "source": source,
+            "source_label": source_label,
+            "is_fallback": bool(is_fallback),
+            "condition": cond_text,
+            "condition_icon": cond_icon,
+            "temp_c": round(float(temp_c), 1) if temp_c is not None else None,
+            "humidity": int(round(float(humidity))) if humidity is not None else None,
+            "rain_rate_mm": round(max(0.0, float(rain_rate_mm or 0.0)), 2),
+            "rain_daily_mm": round(max(0.0, float(rain_daily_mm or 0.0)), 2),
+            "solar_radiation": round(max(0.0, float(solar_rad)), 1) if solar_rad is not None else None,
+            "uv": round(max(0.0, float(uv)), 1) if uv is not None else None,
+            "updated_ts": now_ts,
+            "updated_str": datetime.datetime.fromtimestamp(now_ts).strftime("%H:%M:%S"),
+            "last_error": "",
+        })
+        if is_local_station:
+            weather_state["last_station_ts"] = now_ts
+
+
+def get_weather_snapshot():
+    with weather_lock:
+        snap = dict(weather_state)
+    snap["lan_push_ip"] = _detect_lan_ipv4()
+    return snap
+
+
+def _parse_float(val):
+    if val is None or val == "":
+        return None
+    m = re.search(r"-?\d+(?:\.\d+)?", str(val))
+    return float(m.group(0)) if m else None
+
+
+def _ingest_ecowitt_or_wu_params(params, source_ip=""):
+    """解析 Misol / Ecowitt (POST) 或 Wunderground (GET) 氣象站推送欄位。"""
+    temp_c = _parse_float(params.get("tempc"))
+    if temp_c is None:
+        tf = _parse_float(params.get("tempf") or params.get("indoortempf"))
+        if tf is not None:
+            temp_c = (tf - 32.0) * 5.0 / 9.0
+    hum = _parse_float(params.get("humidity") or params.get("humidityin"))
+    rain_rate_mm = _parse_float(params.get("rainratemm"))
+    if rain_rate_mm is None:
+        rin = _parse_float(params.get("rainratein") or params.get("rainin"))
+        rain_rate_mm = (rin * 25.4) if rin is not None else 0.0
+    rain_daily_mm = _parse_float(params.get("dailyrainmm"))
+    if rain_daily_mm is None:
+        din = _parse_float(params.get("dailyrainin"))
+        rain_daily_mm = (din * 25.4) if din is not None else 0.0
+    solar_rad = _parse_float(params.get("solarradiation") or params.get("solar_radiation"))
+    uv = _parse_float(params.get("uv") or params.get("UV"))
+
+    if temp_c is None and hum is None and solar_rad is None:
+        return False
+    station_name = str(params.get("stationtype") or params.get("model") or "Misol").strip()[:28]
+    _set_weather_state(
+        source="misol_push",
+        source_label=f"📡 本地氣象站 ({station_name})",
+        temp_c=temp_c,
+        humidity=hum,
+        rain_rate_mm=rain_rate_mm,
+        rain_daily_mm=rain_daily_mm,
+        solar_rad=solar_rad,
+        uv=uv,
+        is_fallback=False,
+        is_local_station=True,
+    )
+    return True
+
+
+def _fetch_misol_pull(ip):
+    """主動拉取 Misol / Ecowitt / Fine Offset 本地氣象站（依序嘗試 JSON、HTML、TCP 45000）。"""
+    ok_ip, _ = _validate_lan_station_ip(ip)
+    if not ok_ip:
+        return False
+
+    # 1. Ecowitt GW1100/GW2000/HP2550 HTTP JSON API
+    try:
+        req = urllib.request.Request(f"http://{ip}/get_livedata_info", headers={"User-Agent": "SolarMonitor/1.0"})
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            raw_json = json.loads(resp.read(65536).decode("utf-8", errors="ignore"))
+        if isinstance(raw_json, dict) and ("common_list" in raw_json or "rain" in raw_json):
+            cmap = {str(x.get("id")): x.get("val") for x in (raw_json.get("common_list") or []) if isinstance(x, dict)}
+            rmap = {str(x.get("id")): x.get("val") for x in (raw_json.get("rain") or []) if isinstance(x, dict)}
+            temp_c = _parse_float(cmap.get("0x02"))
+            if temp_c is not None and "F" in str(cmap.get("0x02", "")):
+                temp_c = (temp_c - 32.0) * 5.0 / 9.0
+            hum = _parse_float(cmap.get("0x07"))
+            sol_raw = str(cmap.get("0x15", ""))
+            sol = _parse_float(sol_raw)
+            if sol is not None and "lux" in sol_raw.lower():
+                sol = sol / 126.7
+            uv = _parse_float(cmap.get("0x17"))
+            rr = _parse_float(rmap.get("0x0E")) or 0.0
+            if "in" in str(rmap.get("0x0E", "")).lower():
+                rr *= 25.4
+            rd = _parse_float(rmap.get("0x10")) or 0.0
+            if "in" in str(rmap.get("0x10", "")).lower():
+                rd *= 25.4
+            if temp_c is not None or hum is not None or sol is not None:
+                _set_weather_state("misol_pull", f"📡 Misol 氣象站 ({ip})", temp_c, hum, rr, rd, sol, uv=uv, is_local_station=True)
+                return True
+    except Exception:
+        pass
+
+    # 2. Fine Offset / Misol WH2600/WH2650 livedata.htm
+    try:
+        req = urllib.request.Request(f"http://{ip}/livedata.htm", headers={"User-Agent": "SolarMonitor/1.0"})
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            html_txt = resp.read(65536).decode("utf-8", errors="ignore")
+        vals = dict(re.findall(r'name="([^"]+)"[^>]*value="([^"]*)"', html_txt))
+        if vals:
+            temp_c = _parse_float(vals.get("outTemp"))
+            hum = _parse_float(vals.get("outHumi"))
+            sol = _parse_float(vals.get("solarrad"))
+            uv = _parse_float(vals.get("uvi"))
+            rr = _parse_float(vals.get("rainofhourly")) or 0.0
+            rd = _parse_float(vals.get("rainofdaily")) or 0.0
+            if temp_c is not None or hum is not None or sol is not None:
+                _set_weather_state("misol_pull", f"📡 Misol 氣象站 ({ip})", temp_c, hum, rr, rd, sol, uv=uv, is_local_station=True)
+                return True
+    except Exception:
+        pass
+
+    # 3. Ecowitt / Fine Offset Binary TCP API (Port 45000)
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(2.5)
+        s.connect((ip, 45000))
+        s.sendall(b"\xff\xff\x27\x03\x2a")
+        buf = s.recv(1024)
+        s.close()
+        if len(buf) >= 7 and buf[:3] == b"\xff\xff\x27":
+            i = 5
+            end = len(buf) - 1
+            temp_c = hum = sol = uv = None
+            rr = rd = 0.0
+            while i < end:
+                item = buf[i]
+                i += 1
+                if item == 0x02 and i + 2 <= end:
+                    temp_c = struct.unpack(">h", buf[i:i+2])[0] / 10.0; i += 2
+                elif item == 0x07 and i + 1 <= end:
+                    hum = buf[i]; i += 1
+                elif item == 0x0E and i + 2 <= end:
+                    rr = struct.unpack(">H", buf[i:i+2])[0] / 10.0; i += 2
+                elif item == 0x10 and i + 2 <= end:
+                    rd = struct.unpack(">H", buf[i:i+2])[0] / 10.0; i += 2
+                elif item == 0x15 and i + 4 <= end:
+                    sol = (struct.unpack(">I", buf[i:i+4])[0] / 10.0) / 126.7; i += 4
+                elif item == 0x17 and i + 1 <= end:
+                    uv = buf[i]; i += 1
+                elif item in (0x01, 0x03, 0x04, 0x05, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0F, 0x11, 0x12, 0x16, 0x19):
+                    i += 2
+                elif item in (0x06,):
+                    i += 1
+                elif item in (0x13, 0x14):
+                    i += 4
+                else:
+                    break
+            if temp_c is not None or hum is not None or sol is not None:
+                _set_weather_state("misol_pull", f"📡 Misol 氣象站 ({ip})", temp_c, hum, rr, rd, sol, uv=uv, is_local_station=True)
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _fetch_davis_pull(ip):
+    """主動拉取 Davis WeatherLink Live (http://<ip>/v1/current_conditions)。"""
+    ok_ip, _ = _validate_lan_station_ip(ip)
+    if not ok_ip:
+        return False
+    try:
+        req = urllib.request.Request(f"http://{ip}/v1/current_conditions", headers={"User-Agent": "SolarMonitor/1.0"})
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            j = json.loads(resp.read(65536).decode("utf-8", errors="ignore"))
+        conds = (j.get("data") or {}).get("conditions") or []
+        for c in conds:
+            if not isinstance(c, dict):
+                continue
+            if "temp" in c or "solar_rad" in c:
+                tf = _parse_float(c.get("temp"))
+                temp_c = ((tf - 32.0) * 5.0 / 9.0) if tf is not None else None
+                hum = _parse_float(c.get("hum"))
+                # Davis rain_size: 1=0.01in, 2=0.2mm, 3=0.1mm, 4=0.001in
+                rsize_code = int(c.get("rain_size") or 2)
+                mm_per_click = {1: 0.254, 2: 0.2, 3: 0.1, 4: 0.0254}.get(rsize_code, 0.2)
+                rr = (_parse_float(c.get("rain_rate_last")) or 0.0) * mm_per_click
+                rd = (_parse_float(c.get("rainfall_daily")) or 0.0) * mm_per_click
+                sol = _parse_float(c.get("solar_rad"))
+                uv = _parse_float(c.get("uv_index"))
+                _set_weather_state("davis", f"📡 Davis 氣象站 ({ip})", temp_c, hum, rr, rd, sol, uv=uv, is_local_station=True)
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _fetch_open_meteo(lat, lon, is_fallback=False):
+    """抓取 Open-Meteo 免費開放氣象 API（氣溫、濕度、雨量、天氣代碼、短波太陽輻射 W/m²）。"""
+    try:
+        lat_f = max(-90.0, min(90.0, float(lat or 24.15)))
+        lon_f = max(-180.0, min(180.0, float(lon or 120.67)))
+    except ValueError:
+        lat_f, lon_f = 24.15, 120.67
+    url = (
+        f"https://api.open-meteo.com/v1/forecast?latitude={lat_f:.4f}&longitude={lon_f:.4f}"
+        "&current=temperature_2m,relative_humidity_2m,rain,weather_code,shortwave_radiation"
+        "&daily=rain_sum&timezone=auto&forecast_days=1"
+    )
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "SolarStationMonitor/1.0"})
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            j = json.loads(resp.read(65536).decode("utf-8", errors="ignore"))
+        cur = j.get("current") or {}
+        daily = j.get("daily") or {}
+        wcode = int(cur.get("weather_code", 0) or 0)
+        icon, desc = WMO_WEATHER_MAP.get(wcode, ("🌤️", f"天氣代碼 {wcode}"))
+        daily_rain = (daily.get("rain_sum") or [0.0])[0]
+        label = "🌐 Open-Meteo（備援）" if is_fallback else "🌐 Open-Meteo 氣象"
+        _set_weather_state(
+            source="open_meteo",
+            source_label=label,
+            temp_c=cur.get("temperature_2m"),
+            humidity=cur.get("relative_humidity_2m"),
+            rain_rate_mm=cur.get("rain") or 0.0,
+            rain_daily_mm=daily_rain or 0.0,
+            solar_rad=cur.get("shortwave_radiation"),
+            cond_icon=icon,
+            cond_text=desc,
+            is_fallback=is_fallback,
+            is_local_station=False,
+        )
+        return True
+    except Exception as e:
+        with weather_lock:
+            weather_state["last_error"] = f"Open-Meteo 連線失敗：{e}"
+        return False
+
+
+def update_weather(cfg=None, force=False):
+    global _weather_last_pull_ts, _weather_last_om_ts
+    if cfg is None:
+        cfg = get_all_settings()
+    now_ts = time.time()
+    stype = (cfg.get("weather_station_type") or "auto").strip().lower()
+    sip = (cfg.get("weather_station_ip") or "").strip()
+    lat = cfg.get("weather_lat", "24.15")
+    lon = cfg.get("weather_lon", "120.67")
+
+    with weather_lock:
+        last_st_ts = int(weather_state.get("last_station_ts", 0))
+        cur_src = weather_state.get("source", "")
+
+    # 若剛收到 Misol 本地推送（15 分鐘內）且未強制指定 open_meteo，優先保留本地氣象站即時數據
+    if stype in ("auto", "misol") and cur_src == "misol_push" and (now_ts - last_st_ts) < 900 and not force:
+        return True
+
+    # 嘗試本地氣象站主動拉取（至少間隔 60 秒）
+    if stype in ("auto", "misol", "davis") and sip and (force or (now_ts - _weather_last_pull_ts) >= 60):
+        _weather_last_pull_ts = now_ts
+        ok = _fetch_davis_pull(sip) if stype == "davis" else _fetch_misol_pull(sip)
+        if ok:
+            return True
+
+    # 若仍在等待本地推送且 15 分鐘內曾收到過，不覆蓋
+    if stype in ("auto", "misol") and cur_src == "misol_push" and (now_ts - last_st_ts) < 900:
+        return True
+
+    # 備援或直接抓取 Open-Meteo（每 10 分鐘更新一次）
+    if force or (now_ts - _weather_last_om_ts) >= 600 or not weather_state.get("ok"):
+        _weather_last_om_ts = now_ts
+        is_fb = (stype in ("misol", "davis") and bool(sip))
+        return _fetch_open_meteo(lat, lon, is_fallback=is_fb)
+    return True
+
+
+def _verify_weather_push_auth(client_ip, query_token):
+    cfg = get_all_settings()
+    allowed_ip = (cfg.get("weather_station_ip") or "").strip()
+    if allowed_ip and client_ip == allowed_ip:
+        return True
+    tok = (cfg.get("app_alert_token") or "").strip()
+    if tok and query_token and hmac.compare_digest(str(query_token).strip(), tok):
+        return True
+    # 若未設定指定 IP，僅允許私有區網 IPv4 推送
+    if not allowed_ip:
+        try:
+            ip_obj = ipaddress.ip_address(client_ip)
+            if ip_obj.version == 4 and ip_obj.is_private:
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+@app.route("/api/weather/push", methods=["GET", "POST"])
+def api_weather_push():
+    client_ip = _get_client_ip()
+    if _record_rate_hit(f"wpush:{client_ip}", limit=15, window=60):
+        return jsonify({"ok": False, "error": "rate limit"}), 429
+    q_tok = request.args.get("token", "")
+    if not _verify_weather_push_auth(client_ip, q_tok):
+        return jsonify({"ok": False, "error": "unauthorized weather source"}), 403
+    params = {}
+    params.update(request.args.to_dict(flat=True))
+    if request.form:
+        params.update(request.form.to_dict(flat=True))
+    elif request.is_json:
+        j = request.get_json(silent=True) or {}
+        if isinstance(j, dict):
+            params.update(j)
+    ok = _ingest_ecowitt_or_wu_params(params, source_ip=client_ip)
+    return ("OK" if ok else "NO_DATA"), (200 if ok else 400)
+
+
+@app.route("/api/weather")
+@login_required
+def api_weather_get():
+    return jsonify({"ok": True, "weather": get_weather_snapshot()})
+
+
+@app.route("/api/weather/refresh", methods=["POST"])
+@login_required
+def api_weather_refresh():
+    cfg = get_all_settings()
+    ok = update_weather(cfg, force=True)
+    snap = get_weather_snapshot()
+    if ok and snap.get("ok"):
+        return jsonify({"ok": True, "weather": snap, "message": f"氣象已更新（來源：{snap['source_label']}）"})
+    return jsonify({"ok": False, "weather": snap, "error": snap.get("last_error") or "無法取得氣象資料"}), 502
+
+
+def _start_lan_weather_push_server():
+    """啟動輕量區網 HTTP 推送接收器（供 Misol / Ecowitt Customized Server 走 HTTP 直接推送）。"""
+    cfg = get_all_settings()
+    try:
+        port = int(cfg.get("weather_push_port", "8081") or 8081)
+    except ValueError:
+        port = 8081
+    if port <= 0 or port > 65535:
+        return
+    lan_ip = _detect_lan_ipv4()
+    if not lan_ip or lan_ip == "127.0.0.1":
+        return
+
+    class _WeatherPushHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def _handle(self, raw_body=b""):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path not in ("/api/weather/push", "/data/report", "/weatherstation/updateweatherstation.php"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            client_ip = self.client_address[0]
+            q = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=False))
+            if not _verify_weather_push_auth(client_ip, q.get("token", "")):
+                self.send_response(403)
+                self.end_headers()
+                return
+            if raw_body:
+                body_str = raw_body.decode("utf-8", errors="ignore")
+                q.update(dict(urllib.parse.parse_qsl(body_str, keep_blank_values=False)))
+            ok = _ingest_ecowitt_or_wu_params(q, source_ip=client_ip)
+            self.send_response(200 if ok else 400)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"OK" if ok else b"NO_DATA")
+
+        def do_GET(self):
+            self._handle()
+
+        def do_POST(self):
+            clen = min(16384, int(self.headers.get("Content-Length", "0") or 0))
+            body = self.rfile.read(clen) if clen > 0 else b""
+            self._handle(body)
+
+    try:
+        srv = ThreadingHTTPServer((lan_ip, port), _WeatherPushHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        print(f"Weather LAN push receiver listening on http://{lan_ip}:{port}/api/weather/push")
+    except Exception as e:
+        print(f"Weather push server bind skipped ({lan_ip}:{port}): {e}")
+
+
 if __name__ == "__main__":
     init_db()
     try:
         refresh_daily_summary(days=31)
     except Exception as e:
         print("Initial daily summary error:", e)
+    _start_lan_weather_push_server()
+    threading.Thread(target=update_weather, args=(None, True), daemon=True).start()
     start_mqtt()
     threading.Thread(target=scheduler_loop, daemon=True).start()
     app.run(host=WEB_HOST, port=WEB_PORT, threaded=True)

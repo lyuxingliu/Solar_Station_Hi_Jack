@@ -4,6 +4,17 @@ All notable changes to **Solar_Station_Hi_Jack** are documented in this file.
 
 ---
 
+## [2026-12-10] — 本地氣象站（Misol / Davis）與 Open-Meteo 整合、太陽輻射發電量推估
+
+### ✨ 新增功能 (Added)
+- **儀表板「現場氣象資訊」列**：即時顯示天氣狀況、氣溫（°C）、相對濕度（%）、今日雨量／降雨率（mm）與太陽輻射（W/m²），並標示目前資料來源與更新時間。
+- **系統設定「🌦️ 氣象站與開放氣象設定」**：
+  - 支援 **Misol / Ecowitt / Fine Offset**（同時支援主動拉取 JSON / `livedata.htm` / TCP 45000 及內建區網 HTTP 推送接收器 `/api/weather/push`，相容 WS View Plus `Customized` 推送）、**Davis WeatherLink Live**（`/v1/current_conditions`）與 **Open-Meteo 開放氣象 API**。
+  - 若未設定氣象站 IP 或本地氣象站離線超過 15 分鐘，自動無縫切換至 Open-Meteo 備援。
+- **太陽輻射實測值導入預估可發電量模型**：`_estimate_mppt_potential_and_eff()` 優先採用氣象站／Open-Meteo 的即時太陽輻射（W/m²）結合氣溫模組熱衰減係數推估當下全力可發電量（Wh）與真實 MPPT 效率，無輻射數據時自動退回原本 Vmp/Voc 模型。
+
+---
+
 ## [2026-12-09] — 參數寫入 ACK 重試修復、今日／預估發電量、真實 MPPT 效率與 RWB1 教學
 
 ### ✨ 新增功能 (Added)

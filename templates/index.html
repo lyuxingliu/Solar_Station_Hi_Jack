@@ -323,6 +323,38 @@ body.light-mode #peakShavePanel input[type="time"],
   <!-- 分頁 1：儀表板 -->
   <div id="tab-dash" class="tab-pane active">
 
+  <div class="panel" id="dashWeatherPanel" style="margin-bottom:14px;padding:12px 16px;border-left:4px solid #38bdf8;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span id="wxIcon" style="font-size:1.35rem;">🌤️</span>
+        <strong style="font-size:0.98rem;" data-i18n="wx.dash_title">現場氣象資訊</strong>
+        <span id="wxCondBadge" class="badge" style="font-size:0.84rem;">--</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:0.8rem;color:var(--muted);">
+        <span id="wxSourceLabel">--</span>
+        <span id="wxUpdatedAt"></span>
+      </div>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;">
+      <div class="card" style="padding:10px 12px;">
+        <div class="label" data-i18n="wx.temp">氣溫</div>
+        <div class="val" id="wxTemp" style="font-size:1.25rem;">-- °C</div>
+      </div>
+      <div class="card" style="padding:10px 12px;">
+        <div class="label" data-i18n="wx.humidity">相對濕度</div>
+        <div class="val" id="wxHum" style="font-size:1.25rem;">-- %</div>
+      </div>
+      <div class="card" style="padding:10px 12px;">
+        <div class="label" data-i18n="wx.rain">今日雨量 / 降雨率</div>
+        <div class="val" id="wxRain" style="font-size:1.15rem;">-- mm</div>
+      </div>
+      <div class="card" style="padding:10px 12px;">
+        <div class="label" data-i18n="wx.solar_rad">太陽輻射（發電推估依據）</div>
+        <div class="val" id="wxSolarRad" style="font-size:1.25rem;color:#fbbf24;">-- W/m²</div>
+      </div>
+    </div>
+  </div>
+
   <div class="panel flow-panel" id="systemFlowPanel">
     <div class="flow-header">
       <h3 style="margin:0;" data-i18n="flow.title">⚡ 目前系統能源流向狀態圖</h3>
@@ -757,6 +789,50 @@ body.light-mode #peakShavePanel input[type="time"],
         <label data-i18n="sys.install_cost">系統建置總成本 (元，選填，計算回本進度)</label>
         <input type="number" id="system_install_cost_ntd" min="0" max="10000000" step="1000">
       </div>
+    </div>
+  </div>
+
+  <!-- 氣象站與開放氣象 API 設定 -->
+  <div class="panel" id="weatherSettingsPanel" style="margin-bottom:16px;border-left:4px solid #fbbf24;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+      <div>
+        <h3 style="margin:0;" data-i18n="wx.cfg_title">🌦️ 氣象站與開放氣象設定（發電量推估依據）</h3>
+        <div id="wxCfgLiveHint" style="font-size:0.83rem;color:var(--muted);margin-top:4px;" data-i18n="wx.cfg_desc">支援 Misol / Ecowitt（主動拉取或本地推送）與 Davis 氣象站；未設定或離線時自動改抓 Open-Meteo 開放氣象資料。</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="btn-primary" onclick="saveWeatherSettings()" data-i18n="wx.save">💾 儲存氣象設定</button>
+        <button type="button" onclick="refreshWeatherNow()" data-i18n="wx.refresh">🔄 立即測試更新</button>
+      </div>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label data-i18n="wx.type">氣象來源 / 氣象站種類</label>
+        <select id="cfg_weather_station_type">
+          <option value="auto" data-i18n="wx.type_auto">自動（本地氣象站優先，離線備援 Open-Meteo）</option>
+          <option value="misol" data-i18n="wx.type_misol">Misol / Ecowitt / Fine Offset</option>
+          <option value="davis" data-i18n="wx.type_davis">Davis WeatherLink Live</option>
+          <option value="open_meteo" data-i18n="wx.type_om">僅使用 Open-Meteo 開放氣象 API</option>
+        </select>
+      </div>
+      <div class="field">
+        <label data-i18n="wx.ip">本地氣象站區網 IP（選填，留空改用 Open-Meteo）</label>
+        <input type="text" id="cfg_weather_station_ip" placeholder="192.168.1.100">
+      </div>
+      <div class="field">
+        <label data-i18n="wx.push_port">Misol / Ecowitt 本地推送接收埠 (HTTP)</label>
+        <input type="number" id="cfg_weather_push_port" min="0" max="65535" placeholder="8081">
+      </div>
+      <div class="field">
+        <label data-i18n="wx.lat">Open-Meteo 緯度 (Latitude)</label>
+        <input type="number" id="cfg_weather_lat" step="0.0001" min="-90" max="90" placeholder="24.15">
+      </div>
+      <div class="field">
+        <label data-i18n="wx.lon">Open-Meteo 經度 (Longitude)</label>
+        <input type="number" id="cfg_weather_lon" step="0.0001" min="-180" max="180" placeholder="120.67">
+      </div>
+    </div>
+    <div id="wxPushGuide" style="margin-top:10px;padding:8px 12px;border-radius:8px;background:var(--bg);border:1px solid var(--border);font-size:0.81rem;color:var(--muted);line-height:1.5;">
+      💡 若您的 Misol（如 WS2900 / HP2550）僅支援主動推送，請在 WS View Plus App → <code>Weather Services → Customized</code> 填入：Protocol <code>Ecowitt</code>、Server IP <code id="wxLanIpCode">--</code>、Path <code>/api/weather/push</code>、Port <code id="wxPushPortCode">8081</code>。
     </div>
   </div>
 
@@ -1275,6 +1351,9 @@ function applyStatusToDOM(j) {
     surplusEl.textContent = t("sh.cur_status", { val: j.surplus.text }, "餘電分流狀態：" + j.surplus.text);
     surplusEl.style.color = j.surplus.active ? "var(--ok)" : "#38bdf8";
   }
+  if (j.weather && typeof applyWeatherToDOM === "function") {
+    applyWeatherToDOM(j.weather);
+  }
 }
 
 async function fetchStatus() {
@@ -1666,6 +1745,16 @@ async function loadSettings() {
     cfg_surplus_payload_off: "surplus_payload_off"
   };
   Object.entries(shMap).forEach(([id, k]) => { const el = document.getElementById(id); if (el && s[k] !== undefined) el.value = String(s[k]); });
+  const wxMap = {
+    cfg_weather_station_type: "weather_station_type",
+    cfg_weather_station_ip: "weather_station_ip",
+    cfg_weather_push_port: "weather_push_port",
+    cfg_weather_lat: "weather_lat",
+    cfg_weather_lon: "weather_lon"
+  };
+  Object.entries(wxMap).forEach(([id, k]) => { const el = document.getElementById(id); if (el && s[k] !== undefined) el.value = String(s[k]); });
+  const pCode = document.getElementById("wxPushPortCode");
+  if (pCode && s.weather_push_port) pCode.textContent = String(s.weather_push_port);
   const tFields = ["tariff_summer_peak","tariff_summer_offpeak","tariff_nonsummer_peak","tariff_nonsummer_offpeak","batt_pack_cost_ntd","batt_cycle_life"];
   tFields.forEach(k => { const el = document.getElementById(k); if (el && s[k] !== undefined) el.value = s[k]; });
   const smEnEl = document.getElementById("cfg_smart_supply_enabled");
@@ -2592,6 +2681,60 @@ async function loadAuditLogs() {
       </tr>
     `).join("");
   } catch (e) {}
+}
+
+// ================= 氣象站與 Open-Meteo 整合 =================
+function applyWeatherToDOM(w) {
+  if (!w) return;
+  const iconEl = document.getElementById("wxIcon");
+  const condEl = document.getElementById("wxCondBadge");
+  const srcEl = document.getElementById("wxSourceLabel");
+  const updEl = document.getElementById("wxUpdatedAt");
+  const tempEl = document.getElementById("wxTemp");
+  const humEl = document.getElementById("wxHum");
+  const rainEl = document.getElementById("wxRain");
+  const radEl = document.getElementById("wxSolarRad");
+  const lanIpEl = document.getElementById("wxLanIpCode");
+  if (lanIpEl && w.lan_push_ip) lanIpEl.textContent = w.lan_push_ip;
+  if (iconEl) iconEl.textContent = w.condition_icon || "🌤️";
+  if (condEl) condEl.textContent = w.condition || "--";
+  if (srcEl) srcEl.textContent = w.source_label || "--";
+  if (updEl) updEl.textContent = w.updated_str ? ("@" + w.updated_str) : "";
+  if (tempEl) tempEl.textContent = (w.temp_c !== null && w.temp_c !== undefined) ? `${Number(w.temp_c).toFixed(1)} °C` : "-- °C";
+  if (humEl) humEl.textContent = (w.humidity !== null && w.humidity !== undefined) ? `${w.humidity} %` : "-- %";
+  if (rainEl) {
+    const rd = Number(w.rain_daily_mm || 0).toFixed(1);
+    const rr = Number(w.rain_rate_mm || 0).toFixed(1);
+    rainEl.textContent = `${rd} mm (${rr}/h)`;
+  }
+  if (radEl) radEl.textContent = (w.solar_radiation !== null && w.solar_radiation !== undefined) ? `${Number(w.solar_radiation).toFixed(0)} W/m²` : "-- W/m²";
+}
+
+async function saveWeatherSettings() {
+  const body = {
+    weather_station_type: document.getElementById("cfg_weather_station_type")?.value || "auto",
+    weather_station_ip: document.getElementById("cfg_weather_station_ip")?.value.trim() || "",
+    weather_push_port: document.getElementById("cfg_weather_push_port")?.value.trim() || "8081",
+    weather_lat: document.getElementById("cfg_weather_lat")?.value.trim() || "24.15",
+    weather_lon: document.getElementById("cfg_weather_lon")?.value.trim() || "120.67"
+  };
+  const res = await fetch("/api/settings", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
+  const j = await res.json();
+  toast(j.ok ? (j.message || t("common.saved")) : ("❌ " + (j.error || "")));
+  if (j.ok) {
+    const pCode = document.getElementById("wxPushPortCode");
+    if (pCode) pCode.textContent = body.weather_push_port;
+    setTimeout(fetchStatus, 1500);
+  }
+}
+
+async function refreshWeatherNow() {
+  toast("⏳ 正在更新氣象資料...");
+  const res = await fetch("/api/weather/refresh", { method: "POST", headers: {"Content-Type": "application/json"}, body: "{}" });
+  const j = await res.json();
+  if (j.weather) applyWeatherToDOM(j.weather);
+  toast(j.ok ? ("✅ " + j.message) : ("❌ " + (j.error || "更新失敗")));
+  fetchStatus();
 }
 
 </script>
