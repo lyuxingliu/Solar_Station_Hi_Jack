@@ -929,12 +929,19 @@ def request_immediate_poll():
 def on_mqtt_connect(client, userdata, flags, reason_code, properties):
     print(f"[MQTT] Connected: {reason_code}")
     client.subscribe(f"dtu/{DTU_ID}/pub/#")
+    client.subscribe("weather/loop")
 
 def on_mqtt_message(client, userdata, msg):
     try:
         raw_str = msg.payload[1:].decode("utf-8", errors="ignore") if msg.payload.startswith(b"\x00") else msg.payload.decode("utf-8", errors="ignore")
         data = json.loads(raw_str)
     except Exception:
+        return
+    if msg.topic == "weather/loop" and isinstance(data, dict):
+        try:
+            _ingest_weewx_mqtt(data)
+        except Exception:
+            pass
         return
 
     # 1. 自動回覆 ACK 保持 RWB1 在線
@@ -3853,6 +3860,51 @@ def _parse_float(val):
     return float(m.group(0)) if m else None
 
 
+def _ingest_weewx_mqtt(data):
+    """解析 WeeWX weewx-mqtt 發布至 weather/loop 的 JSON 封包。"""
+    if not isinstance(data, dict):
+        return False
+    temp_c = _parse_float(data.get("outTemp_C"))
+    if temp_c is None:
+        tf = _parse_float(data.get("outTemp_F"))
+        if tf is not None:
+            temp_c = (tf - 32.0) * 5.0 / 9.0
+    hum = _parse_float(data.get("outHumidity"))
+    rain_rate_mm = _parse_float(data.get("rainRate_mm_per_hour"))
+    if rain_rate_mm is None:
+        r_cm = _parse_float(data.get("rainRate_cm_per_hour"))
+        if r_cm is not None:
+            rain_rate_mm = r_cm * 10.0
+        else:
+            r_in = _parse_float(data.get("rainRate_inch_per_hour"))
+            rain_rate_mm = (r_in * 25.4) if r_in is not None else 0.0
+    rain_daily_mm = _parse_float(data.get("dayRain_mm"))
+    if rain_daily_mm is None:
+        d_cm = _parse_float(data.get("dayRain_cm"))
+        if d_cm is not None:
+            rain_daily_mm = d_cm * 10.0
+        else:
+            d_in = _parse_float(data.get("dayRain_in"))
+            rain_daily_mm = (d_in * 25.4) if d_in is not None else 0.0
+    solar_rad = _parse_float(data.get("radiation_Wpm2") if "radiation_Wpm2" in data else data.get("radiation"))
+    uv = _parse_float(data.get("UV"))
+    if temp_c is None and hum is None and solar_rad is None:
+        return False
+    _set_weather_state(
+        source="weewx_mqtt",
+        source_label="📡 WeeWX (HP2000 MQTT)",
+        temp_c=temp_c,
+        humidity=hum,
+        rain_rate_mm=rain_rate_mm,
+        rain_daily_mm=rain_daily_mm,
+        solar_rad=solar_rad,
+        uv=uv,
+        is_fallback=False,
+        is_local_station=True,
+    )
+    return True
+
+
 def _ingest_ecowitt_or_wu_params(params, source_ip=""):
     """解析 Misol / Ecowitt (POST) 或 Wunderground / HP2000 PHP (GET) 氣象站推送欄位。"""
     params = {str(k).lower(): v for k, v in (params or {}).items()}
@@ -4203,8 +4255,8 @@ def update_weather(cfg=None, force=False):
         last_st_ts = int(weather_state.get("last_station_ts", 0))
         cur_src = weather_state.get("source", "")
 
-    # 若剛收到 Misol 本地推送（15 分鐘內）且未強制指定 open_meteo，優先保留本地氣象站即時數據
-    if stype in ("auto", "misol") and cur_src == "misol_push" and (now_ts - last_st_ts) < 900 and not force:
+    # 若剛收到本地推送或 WeeWX MQTT（15 分鐘內）且未強制指定 open_meteo，優先保留本地氣象站即時數據
+    if stype in ("auto", "misol", "misol_hp1000") and cur_src in ("misol_push", "weewx_mqtt") and (now_ts - last_st_ts) < 900 and not force:
         return True
 
     # 嘗試本地氣象站主動拉取（至少間隔 60 秒）
@@ -4220,7 +4272,7 @@ def update_weather(cfg=None, force=False):
             return True
 
     # 若仍在等待本地推送且 15 分鐘內曾收到過，不覆蓋
-    if stype in ("auto", "misol") and cur_src == "misol_push" and (now_ts - last_st_ts) < 900:
+    if stype in ("auto", "misol", "misol_hp1000") and cur_src in ("misol_push", "weewx_mqtt") and (now_ts - last_st_ts) < 900:
         return True
 
     # 備援或直接抓取 Open-Meteo（每 10 分鐘更新一次）
