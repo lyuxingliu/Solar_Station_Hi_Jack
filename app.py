@@ -339,10 +339,11 @@ DEFAULT_SETTINGS = {
     "surplus_mqtt_topic": "cmnd/solar_surplus/POWER",
     "surplus_payload_on": "ON",
     "surplus_payload_off": "OFF",
-    # 氣象站與開放氣象 API 整合（auto / misol / davis / open_meteo）
+    # 氣象站與開放氣象 API 整合（auto / mqtt / misol / misol_hp1000 / davis / open_meteo）
     "weather_station_type": "auto",
     "weather_station_ip": "",
     "weather_push_port": "8081",
+    "weather_mqtt_topic": "weather/loop",
     "weather_lat": "24.15",
     "weather_lon": "120.67",
 }
@@ -926,10 +927,28 @@ def request_immediate_poll():
     finally:
         _rpc_lock.release()
 
+_active_weather_mqtt_topic = "weather/loop"
+
+def _refresh_weather_mqtt_subscription(new_topic=None):
+    global _active_weather_mqtt_topic
+    if new_topic is None:
+        new_topic = (get_all_settings().get("weather_mqtt_topic") or "weather/loop").strip()
+    if not _is_safe_mqtt_topic(new_topic):
+        new_topic = "weather/loop"
+    old_topic = _active_weather_mqtt_topic
+    _active_weather_mqtt_topic = new_topic
+    if mqtt_client is not None:
+        try:
+            if old_topic and old_topic != new_topic:
+                mqtt_client.unsubscribe(old_topic)
+            mqtt_client.subscribe(new_topic)
+        except Exception:
+            pass
+
 def on_mqtt_connect(client, userdata, flags, reason_code, properties):
     print(f"[MQTT] Connected: {reason_code}")
     client.subscribe(f"dtu/{DTU_ID}/pub/#")
-    client.subscribe("weather/loop")
+    _refresh_weather_mqtt_subscription()
 
 def on_mqtt_message(client, userdata, msg):
     try:
@@ -937,7 +956,7 @@ def on_mqtt_message(client, userdata, msg):
         data = json.loads(raw_str)
     except Exception:
         return
-    if msg.topic == "weather/loop" and isinstance(data, dict):
+    if msg.topic == _active_weather_mqtt_topic and isinstance(data, dict):
         try:
             _ingest_weewx_mqtt(data)
         except Exception:
@@ -2286,10 +2305,10 @@ def api_settings():
                     return jsonify({"ok": False, "error": "SMTP Port 必須為 1~65535 的整數"}), 400
             if k == "ui_language" and val_str not in ALLOWED_UI_LANGS:
                 return jsonify({"ok": False, "error": "不支援的介面語系"}), 400
-            if k in ("ha_discovery_prefix", "ha_state_topic", "surplus_mqtt_topic") and val_str:
+            if k in ("ha_discovery_prefix", "ha_state_topic", "surplus_mqtt_topic", "weather_mqtt_topic") and val_str:
                 if not _is_safe_mqtt_topic(val_str):
                     return jsonify({"ok": False, "error": f"MQTT 主題格式無效 ({k})，僅允許英數、_、-、/"}), 400
-            if k == "weather_station_type" and val_str not in ("auto", "misol", "misol_hp1000", "davis", "open_meteo"):
+            if k == "weather_station_type" and val_str not in ("auto", "mqtt", "misol", "misol_hp1000", "davis", "open_meteo"):
                 return jsonify({"ok": False, "error": "不支援的氣象站類型"}), 400
             if k == "weather_station_ip" and val_str:
                 ok_wip, wip_err = _validate_lan_station_ip(val_str)
@@ -2321,6 +2340,8 @@ def api_settings():
         if any(k.startswith("surplus_") for k in updates):
             evaluate_pv_surplus(new_cfg)
         if any(k.startswith("weather_") for k in updates):
+            if "weather_mqtt_topic" in updates:
+                _refresh_weather_mqtt_subscription(new_cfg.get("weather_mqtt_topic"))
             threading.Thread(target=update_weather, args=(new_cfg, True), daemon=True).start()
 
     if "user_email" in payload and payload["user_email"].strip():
@@ -4255,8 +4276,17 @@ def update_weather(cfg=None, force=False):
         last_st_ts = int(weather_state.get("last_station_ts", 0))
         cur_src = weather_state.get("source", "")
 
-    # 若剛收到本地推送或 WeeWX MQTT（15 分鐘內）且未強制指定 open_meteo，優先保留本地氣象站即時數據
-    if stype in ("auto", "misol", "misol_hp1000") and cur_src in ("misol_push", "weewx_mqtt") and (now_ts - last_st_ts) < 900 and not force:
+    # 若剛收到本地推送或 MQTT 氣象（15 分鐘內）且未強制指定 open_meteo，優先保留本地氣象站即時數據
+    if stype in ("auto", "mqtt", "misol", "misol_hp1000") and cur_src in ("misol_push", "weewx_mqtt") and (now_ts - last_st_ts) < 900 and not force:
+        return True
+
+    # MQTT 專用模式：不執行 HTTP/TCP 拉取，若 15 分鐘內有 MQTT 數據即保留，否則備援 Open-Meteo
+    if stype == "mqtt":
+        if cur_src == "weewx_mqtt" and (now_ts - last_st_ts) < 900:
+            return True
+        if force or (now_ts - _weather_last_om_ts) >= 600 or not weather_state.get("ok"):
+            _weather_last_om_ts = now_ts
+            return _fetch_open_meteo(lat, lon, is_fallback=True)
         return True
 
     # 嘗試本地氣象站主動拉取（至少間隔 60 秒）

@@ -353,5 +353,7 @@
   "wx.ip": "気象ステーション LAN IP（空欄時は Open-Meteo）",
   "wx.push_port": "Misol / Ecowitt ローカルプッシュ受信ポート (HTTP)",
   "wx.lat": "Open-Meteo 緯度 (Latitude)",
-  "wx.lon": "Open-Meteo 経度 (Longitude)"
+  "wx.lon": "Open-Meteo 経度 (Longitude)",
+  "wx.type_mqtt": "MQTT 気象購読（WeeWX / JSON）",
+  "wx.mqtt_topic": "MQTT 気象トピック（WeeWX 既定 weather/loop）"
 }

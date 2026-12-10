@@ -353,5 +353,7 @@
   "wx.ip": "Local Weather Station IP (optional; blank uses Open-Meteo)",
   "wx.push_port": "Misol / Ecowitt Local HTTP Push Port",
   "wx.lat": "Open-Meteo Latitude",
-  "wx.lon": "Open-Meteo Longitude"
+  "wx.lon": "Open-Meteo Longitude",
+  "wx.type_mqtt": "MQTT Weather Subscription (WeeWX / JSON)",
+  "wx.mqtt_topic": "MQTT Weather Topic (WeeWX default: weather/loop)"
 }

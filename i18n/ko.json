@@ -353,5 +353,7 @@
   "wx.ip": "로컬 기상 관측소 IP (비우면 Open-Meteo 사용)",
   "wx.push_port": "Misol / Ecowitt 로컬 HTTP 푸시 포트",
   "wx.lat": "Open-Meteo 위도 (Latitude)",
-  "wx.lon": "Open-Meteo 경도 (Longitude)"
+  "wx.lon": "Open-Meteo 경도 (Longitude)",
+  "wx.type_mqtt": "MQTT 기상 구독 (WeeWX / JSON)",
+  "wx.mqtt_topic": "MQTT 기상 토픽 (WeeWX 기본 weather/loop)"
 }

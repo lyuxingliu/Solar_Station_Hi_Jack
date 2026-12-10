@@ -353,5 +353,7 @@
   "wx.ip": "本地气象站局域网 IP（选填，留空改用 Open-Meteo）",
   "wx.push_port": "Misol / Ecowitt 本地推送接收端口 (HTTP)",
   "wx.lat": "Open-Meteo 纬度 (Latitude)",
-  "wx.lon": "Open-Meteo 经度 (Longitude)"
+  "wx.lon": "Open-Meteo 经度 (Longitude)",
+  "wx.type_mqtt": "MQTT 气象订阅（WeeWX / 自定义 JSON）",
+  "wx.mqtt_topic": "MQTT 气象订阅主题（WeeWX 默认 weather/loop）"
 }

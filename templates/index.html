@@ -809,11 +809,16 @@ body.light-mode #peakShavePanel input[type="time"],
         <label data-i18n="wx.type">氣象來源 / 氣象站種類</label>
         <select id="cfg_weather_station_type">
           <option value="auto" data-i18n="wx.type_auto">自動（本地氣象站優先，離線備援 Open-Meteo）</option>
+          <option value="mqtt" data-i18n="wx.type_mqtt">MQTT 氣象訂閱（WeeWX / 自訂 JSON）</option>
           <option value="misol" data-i18n="wx.type_misol">Misol / Ecowitt / Fine Offset（自動偵測）</option>
           <option value="misol_hp1000">Misol HP1000 / WS1001 (EasyWeather UDP 6000 / TCP 6500)</option>
           <option value="davis" data-i18n="wx.type_davis">Davis WeatherLink Live</option>
           <option value="open_meteo" data-i18n="wx.type_om">僅使用 Open-Meteo 開放氣象 API</option>
         </select>
+      </div>
+      <div class="field">
+        <label data-i18n="wx.mqtt_topic">MQTT 氣象訂閱主題（WeeWX 預設 weather/loop）</label>
+        <input type="text" id="cfg_weather_mqtt_topic" placeholder="weather/loop">
       </div>
       <div class="field">
         <label data-i18n="wx.ip">本地氣象站區網 IP（選填，留空改用 Open-Meteo）</label>
@@ -1750,6 +1755,7 @@ async function loadSettings() {
     cfg_weather_station_type: "weather_station_type",
     cfg_weather_station_ip: "weather_station_ip",
     cfg_weather_push_port: "weather_push_port",
+    cfg_weather_mqtt_topic: "weather_mqtt_topic",
     cfg_weather_lat: "weather_lat",
     cfg_weather_lon: "weather_lon"
   };
@@ -2725,6 +2731,7 @@ async function saveWeatherSettings() {
     weather_station_type: document.getElementById("cfg_weather_station_type")?.value || "auto",
     weather_station_ip: document.getElementById("cfg_weather_station_ip")?.value.trim() || "",
     weather_push_port: document.getElementById("cfg_weather_push_port")?.value.trim() || "8081",
+    weather_mqtt_topic: document.getElementById("cfg_weather_mqtt_topic")?.value.trim() || "weather/loop",
     weather_lat: document.getElementById("cfg_weather_lat")?.value.trim() || "24.15",
     weather_lon: document.getElementById("cfg_weather_lon")?.value.trim() || "120.67"
   };
