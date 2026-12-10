@@ -775,12 +775,19 @@ body.light-mode #peakShavePanel input[type="time"],
   <div class="panel" id="pvSpecPanel" style="margin-bottom:16px;border-left:4px solid var(--ok);">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
       <div>
-        <h3 style="margin:0;" data-i18n="sys.pv_spec_title">☀️ 系統硬體參數（太陽能陣列規格）</h3>
-        <div style="font-size:0.84rem;color:var(--muted);margin-top:4px;" data-i18n="sys.pv_spec_desc">用於推估當下全力可發電量 (Wh) 與 MPPT 日照利用效率，增減太陽能板時可隨時調整。</div>
+        <h3 style="margin:0;" data-i18n="sys.pv_spec_title">☀️ 系統硬體參數（太陽能陣列與採集器）</h3>
+        <div style="font-size:0.84rem;color:var(--muted);margin-top:4px;" data-i18n="sys.pv_spec_desc">用於推估當下全力可發電量 (Wh)、MPPT 日照利用效率、回本進度與 RWB1 採集器連線診斷。</div>
       </div>
-      <button type="button" class="btn-ok" onclick="savePvSpecSettings()" data-i18n="sys.pv_spec_save">💾 儲存硬體參數</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="btn-ok" onclick="savePvSpecSettings()" data-i18n="sys.pv_spec_save">💾 儲存硬體參數</button>
+        <button type="button" onclick="testDtuPing()" data-i18n="sys.dtu_ping">📡 測試採集器連線</button>
+      </div>
     </div>
     <div class="form-grid">
+      <div class="field">
+        <label data-i18n="sys.dtu_ip">RWB1 採集器區網 IP（選填，供連線檢測用）</label>
+        <input type="text" id="dtu_ip" placeholder="192.168.1.100">
+      </div>
       <div class="field">
         <label data-i18n="sys.pv_rated_w">太陽能板有效總額定瓦數 (W)</label>
         <input type="number" id="pv_array_rated_w" min="100" max="50000" step="10">
@@ -1731,6 +1738,8 @@ async function loadSettings() {
   document.getElementById("alert_batt_low_v").value = s.alert_batt_low_v;
   document.getElementById("alert_inv_temp").value = s.alert_inv_temp;
   document.getElementById("alert_ctrl_temp").value = s.alert_ctrl_temp;
+  const dtuIpEl = document.getElementById("dtu_ip");
+  if (dtuIpEl) dtuIpEl.value = s.dtu_ip || "";
   const pvRatedEl = document.getElementById("pv_array_rated_w");
   if (pvRatedEl) pvRatedEl.value = s.pv_array_rated_w || "1933";
   const costEl = document.getElementById("system_install_cost_ntd");
@@ -1897,16 +1906,30 @@ async function saveScheduleSettings() {
 }
 
 async function savePvSpecSettings() {
+  const dtuIp = document.getElementById("dtu_ip")?.value.trim() || "";
   const val = document.getElementById("pv_array_rated_w")?.value || "1933";
   const cost = document.getElementById("system_install_cost_ntd")?.value || "0";
   const res = await fetch("/api/settings", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ pv_array_rated_w: val, system_install_cost_ntd: cost })
+    body: JSON.stringify({ dtu_ip: dtuIp, pv_array_rated_w: val, system_install_cost_ntd: cost })
   });
   const j = await res.json();
   toast(j.ok ? (j.message || t("common.saved")) : ("❌ " + (j.error || "")));
   fetchStatus();
+}
+
+async function testDtuPing() {
+  const dtuIp = document.getElementById("dtu_ip")?.value.trim() || "";
+  if (!dtuIp) { toast("❌ 請先輸入 RWB1 採集器區網 IP"); return; }
+  toast("⏳ 正在測試採集器連線 (" + dtuIp + ")...");
+  const res = await fetch("/api/dtu/ping", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ dtu_ip: dtuIp })
+  });
+  const j = await res.json();
+  toast(j.message || (j.ok ? "✅ 連線正常" : ("❌ " + (j.error || "無回應"))));
 }
 
 async function saveSysSettings() {

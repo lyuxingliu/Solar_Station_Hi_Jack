@@ -355,5 +355,7 @@
   "wx.lat": "Open-Meteo 緯度 (Latitude)",
   "wx.lon": "Open-Meteo 經度 (Longitude)",
   "wx.type_mqtt": "MQTT 氣象訂閱（WeeWX / 自訂 JSON）",
-  "wx.mqtt_topic": "MQTT 氣象訂閱主題（WeeWX 預設 weather/loop）"
+  "wx.mqtt_topic": "MQTT 氣象訂閱主題（WeeWX 預設 weather/loop）",
+  "sys.dtu_ip": "RWB1 採集器區網 IP（選填，供連線檢測用）",
+  "sys.dtu_ping": "📡 測試採集器連線"
 }

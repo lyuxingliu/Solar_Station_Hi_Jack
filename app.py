@@ -324,6 +324,8 @@ DEFAULT_SETTINGS = {
     "ui_language": "auto",
     # 太陽能板有效總額定瓦數 (W)，預設 5×335W URE + 1×300W TSEC (2P3S 串接失配後約 1933W)
     "pv_array_rated_w": "1933",
+    # RWB1 採集器區網 IP（選填，供連線診斷與紀錄用）
+    "dtu_ip": "",
     # 系統總建置成本 (元，0 表示不計算回本進度)
     "system_install_cost_ntd": "0",
     # Home Assistant MQTT Auto-Discovery
@@ -2314,6 +2316,10 @@ def api_settings():
                 ok_wip, wip_err = _validate_lan_station_ip(val_str)
                 if not ok_wip:
                     return jsonify({"ok": False, "error": wip_err}), 400
+            if k == "dtu_ip" and val_str:
+                ok_dip, dip_err = _validate_lan_station_ip(val_str)
+                if not ok_dip:
+                    return jsonify({"ok": False, "error": dip_err.replace("氣象站", "採集器")}), 400
             if k == "weather_lat" and val_str:
                 try:
                     lat_v = float(val_str)
@@ -4354,6 +4360,51 @@ def api_weather_push():
             params.update(j)
     ok = _ingest_ecowitt_or_wu_params(params, source_ip=client_ip)
     return ("OK" if ok else "NO_DATA"), (200 if ok else 400)
+
+
+@app.route("/api/dtu/ping", methods=["POST"])
+@login_required
+def api_dtu_ping():
+    import subprocess
+    cfg = get_all_settings()
+    payload = request.get_json(silent=True) or {}
+    ip_str = str(payload.get("dtu_ip") or cfg.get("dtu_ip") or "").strip()
+    if not ip_str:
+        return jsonify({"ok": False, "error": "請先輸入 RWB1 採集器區網 IP"}), 400
+    ok_ip, err_msg = _validate_lan_station_ip(ip_str)
+    if not ok_ip:
+        return jsonify({"ok": False, "error": err_msg.replace("氣象站", "採集器")}), 400
+
+    ping_ok = False
+    latency_ms = None
+    try:
+        proc = subprocess.run(
+            ["ping", "-c", "2", "-W", "1", ip_str],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+        ping_ok = (proc.returncode == 0)
+        if ping_ok:
+            m = re.search(r"time=([0-9.]+)\s*ms", proc.stdout)
+            if m:
+                latency_ms = round(float(m.group(1)), 1)
+    except Exception:
+        ping_ok = False
+
+    with state_lock:
+        last_ts = int(latest_data.get("timestamp", 0) or 0)
+    mqtt_gap = int(time.time()) - last_ts if last_ts > 0 else 999999
+    mqtt_online = mqtt_gap < 180
+
+    if ping_ok and mqtt_online:
+        msg = f"✅ {ip_str} Ping 正常（{latency_ms or '--'} ms）｜MQTT 封包正常（{mqtt_gap} 秒前）"
+    elif ping_ok:
+        msg = f"⚠️ {ip_str} Ping 正常（{latency_ms or '--'} ms），但已 {mqtt_gap} 秒未收到 MQTT 封包（建議由路由器踢除重連或重新上電）"
+    else:
+        msg = f"❌ {ip_str} Ping 無回應（請確認 RWB1 Wi-Fi 連線或路由器 DHCP 靜態配發是否已生效）"
+    return jsonify({"ok": ping_ok, "ping_ok": ping_ok, "latency_ms": latency_ms, "mqtt_online": mqtt_online, "message": msg})
 
 
 @app.route("/api/weather")

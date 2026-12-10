@@ -355,5 +355,7 @@
   "wx.lat": "Open-Meteo 纬度 (Latitude)",
   "wx.lon": "Open-Meteo 经度 (Longitude)",
   "wx.type_mqtt": "MQTT 气象订阅（WeeWX / 自定义 JSON）",
-  "wx.mqtt_topic": "MQTT 气象订阅主题（WeeWX 默认 weather/loop）"
+  "wx.mqtt_topic": "MQTT 气象订阅主题（WeeWX 默认 weather/loop）",
+  "sys.dtu_ip": "RWB1 采集器局域网 IP（选填，供连接检测用）",
+  "sys.dtu_ping": "📡 测试采集器连接"
 }

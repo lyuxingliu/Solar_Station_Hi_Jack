@@ -355,5 +355,7 @@
   "wx.lat": "Open-Meteo 緯度 (Latitude)",
   "wx.lon": "Open-Meteo 経度 (Longitude)",
   "wx.type_mqtt": "MQTT 気象購読（WeeWX / JSON）",
-  "wx.mqtt_topic": "MQTT 気象トピック（WeeWX 既定 weather/loop）"
+  "wx.mqtt_topic": "MQTT 気象トピック（WeeWX 既定 weather/loop）",
+  "sys.dtu_ip": "RWB1 コレクター LAN IP（任意・疎通確認用）",
+  "sys.dtu_ping": "📡 接続テスト (Ping)"
 }

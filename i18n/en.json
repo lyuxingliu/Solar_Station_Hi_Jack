@@ -355,5 +355,7 @@
   "wx.lat": "Open-Meteo Latitude",
   "wx.lon": "Open-Meteo Longitude",
   "wx.type_mqtt": "MQTT Weather Subscription (WeeWX / JSON)",
-  "wx.mqtt_topic": "MQTT Weather Topic (WeeWX default: weather/loop)"
+  "wx.mqtt_topic": "MQTT Weather Topic (WeeWX default: weather/loop)",
+  "sys.dtu_ip": "RWB1 DTU LAN IP (optional, for connectivity check)",
+  "sys.dtu_ping": "📡 Ping DTU"
 }
