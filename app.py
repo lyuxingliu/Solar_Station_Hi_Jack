@@ -2282,7 +2282,7 @@ def api_settings():
             if k in ("ha_discovery_prefix", "ha_state_topic", "surplus_mqtt_topic") and val_str:
                 if not _is_safe_mqtt_topic(val_str):
                     return jsonify({"ok": False, "error": f"MQTT 主題格式無效 ({k})，僅允許英數、_、-、/"}), 400
-            if k == "weather_station_type" and val_str not in ("auto", "misol", "davis", "open_meteo"):
+            if k == "weather_station_type" and val_str not in ("auto", "misol", "misol_hp1000", "davis", "open_meteo"):
                 return jsonify({"ok": False, "error": "不支援的氣象站類型"}), 400
             if k == "weather_station_ip" and val_str:
                 ok_wip, wip_err = _validate_lan_station_ip(val_str)
@@ -3858,6 +3858,130 @@ def _ingest_ecowitt_or_wu_params(params, source_ip=""):
     return True
 
 
+def _fetch_hp1000_pull(ip):
+    """依據 WeeWX HP1000.py EasyWeather 協議（UDP 6000 SEARCH + TCP 6500 SETUP/NOWRECORD）抓取 Misol HP1000/WS1001。"""
+    ok_ip, _ = _validate_lan_station_ip(ip)
+    if not ok_ip:
+        return False
+
+    def _hp_cmd(arg):
+        return (b"PC2000".ljust(8, b"\x00") + b"READ".ljust(8, b"\x00") + arg.encode("ascii").ljust(12, b"\x00")).ljust(40, b"\x00")
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.settimeout(4.0)
+    try:
+        srv.bind(("0.0.0.0", 6500))
+        srv.listen(2)
+    except OSError:
+        srv.close()
+        return False
+
+    # 送出 UDP 6000 PC2000 SEARCH（先單播指定 IP，若同網段再嘗試子網廣播）
+    bc_data = b"PC2000\x00\x00SEARCH\x00\x00" + b"\x00" * 24
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    udp.settimeout(2.5)
+    ws_name = "HP1000"
+    got_udp = False
+    try:
+        targets = [ip]
+        parts = ip.split(".")
+        if len(parts) == 4:
+            bcast = ".".join(parts[:3] + ["255"])
+            if bcast not in targets:
+                targets.append(bcast)
+        for tgt in targets:
+            try:
+                udp.sendto(bc_data, (tgt, 6000))
+            except OSError:
+                pass
+        data, _ = udp.recvfrom(512)
+        if len(data) >= 8:
+            ws_name = data[0:8].decode("ascii", errors="ignore").rstrip("\x00") or "HP1000"
+            got_udp = True
+    except Exception:
+        pass
+    finally:
+        udp.close()
+
+    if not got_udp:
+        srv.close()
+        return False
+
+    conn = None
+    try:
+        conn, _ = srv.accept()
+        conn.settimeout(4.0)
+        # 1. 讀取 SETUP 取得單位與主機天氣圖示
+        conn.sendall(_hp_cmd("SETUP"))
+        setup_rx = conn.recv(1024)
+        temp_unit, rain_unit, solar_unit, cur_wx = 0, 0, 2, None
+        if len(setup_rx) >= 55:
+            st = struct.unpack("8s8s8s8s8s15b", setup_rx[:55])
+            temp_unit = st[7]
+            rain_unit = st[10]
+            solar_unit = st[11]
+            cur_wx = st[17]
+
+        # 2. 讀取 NOWRECORD 取得即時感測數據
+        conn.sendall(_hp_cmd("NOWRECORD"))
+        now_rx = conn.recv(1024)
+        if len(now_rx) < 104:
+            return False
+        n = struct.unpack("8s8s16s8shbb14fbbh", now_rx[:104])
+        out_hum = None if n[6] == 127 or n[6] < 0 else int(n[6])
+        out_temp = None if n[10] >= 3276 else float(n[10])
+        if out_temp is not None and temp_unit == 1:
+            out_temp = (out_temp - 32.0) * 5.0 / 9.0
+        rain_rate = 0.0 if n[15] >= 214748367 or n[15] < 0 else float(n[15])
+        daily_rain = 0.0 if n[16] >= 214748367 or n[16] < 0 else float(n[16])
+        if rain_unit == 1:
+            rain_rate *= 25.4
+            daily_rain *= 25.4
+        rad = None if n[20] > 2147480 or n[20] < 0 else float(n[20])
+        if rad is not None:
+            if solar_unit == 0:      # lux -> W/m²
+                rad = rad / 126.7
+            elif solar_unit == 1:    # fc -> W/m²
+                rad = rad * 0.04358
+        uv = None if n[21] < 0 else int(n[21])
+
+        hp_wx_map = {
+            0: ("☀️", "晴朗"),
+            1: ("🌤️", "晴時多雲"),
+            2: ("⛅", "多雲"),
+            3: ("🌧️", "降雨"),
+            4: ("⛈️", "雷雨"),
+        }
+        c_icon, c_txt = hp_wx_map.get(cur_wx, (None, None))
+        _set_weather_state(
+            source="misol_hp1000",
+            source_label=f"📡 Misol {ws_name} ({ip})",
+            temp_c=out_temp,
+            humidity=out_hum,
+            rain_rate_mm=rain_rate,
+            rain_daily_mm=daily_rain,
+            solar_rad=rad,
+            uv=uv,
+            cond_icon=c_icon,
+            cond_text=c_txt,
+            is_fallback=False,
+            is_local_station=True,
+        )
+        return True
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        srv.close()
+
+
 def _fetch_misol_pull(ip):
     """主動拉取 Misol / Ecowitt / Fine Offset 本地氣象站（依序嘗試 JSON、HTML、TCP 45000）。"""
     ok_ip, _ = _validate_lan_station_ip(ip)
@@ -3953,6 +4077,9 @@ def _fetch_misol_pull(ip):
                 return True
     except Exception:
         pass
+    # 4. Misol HP1000 / WS1001 EasyWeather (UDP 6000 + TCP 6500)
+    if _fetch_hp1000_pull(ip):
+        return True
     return False
 
 
@@ -4048,9 +4175,14 @@ def update_weather(cfg=None, force=False):
         return True
 
     # 嘗試本地氣象站主動拉取（至少間隔 60 秒）
-    if stype in ("auto", "misol", "davis") and sip and (force or (now_ts - _weather_last_pull_ts) >= 60):
+    if stype in ("auto", "misol", "misol_hp1000", "davis") and sip and (force or (now_ts - _weather_last_pull_ts) >= 60):
         _weather_last_pull_ts = now_ts
-        ok = _fetch_davis_pull(sip) if stype == "davis" else _fetch_misol_pull(sip)
+        if stype == "davis":
+            ok = _fetch_davis_pull(sip)
+        elif stype == "misol_hp1000":
+            ok = _fetch_hp1000_pull(sip)
+        else:
+            ok = _fetch_misol_pull(sip)
         if ok:
             return True
 
@@ -4061,7 +4193,7 @@ def update_weather(cfg=None, force=False):
     # 備援或直接抓取 Open-Meteo（每 10 分鐘更新一次）
     if force or (now_ts - _weather_last_om_ts) >= 600 or not weather_state.get("ok"):
         _weather_last_om_ts = now_ts
-        is_fb = (stype in ("misol", "davis") and bool(sip))
+        is_fb = (stype in ("misol", "misol_hp1000", "davis") and bool(sip))
         return _fetch_open_meteo(lat, lon, is_fallback=is_fb)
     return True
 

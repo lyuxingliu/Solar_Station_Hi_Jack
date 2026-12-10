@@ -809,7 +809,8 @@ body.light-mode #peakShavePanel input[type="time"],
         <label data-i18n="wx.type">氣象來源 / 氣象站種類</label>
         <select id="cfg_weather_station_type">
           <option value="auto" data-i18n="wx.type_auto">自動（本地氣象站優先，離線備援 Open-Meteo）</option>
-          <option value="misol" data-i18n="wx.type_misol">Misol / Ecowitt / Fine Offset</option>
+          <option value="misol" data-i18n="wx.type_misol">Misol / Ecowitt / Fine Offset（自動偵測）</option>
+          <option value="misol_hp1000">Misol HP1000 / WS1001 (EasyWeather UDP 6000 / TCP 6500)</option>
           <option value="davis" data-i18n="wx.type_davis">Davis WeatherLink Live</option>
           <option value="open_meteo" data-i18n="wx.type_om">僅使用 Open-Meteo 開放氣象 API</option>
         </select>
