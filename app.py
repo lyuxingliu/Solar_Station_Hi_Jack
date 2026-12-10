@@ -2766,21 +2766,53 @@ if "_orig_parse_vphbq" not in globals() and "parse_vphbq" in globals():
             ):
                 BYPASS_CURRENT_OFFSET = 2.2
                 d["est_output_w"] = round((d["inv_charge_current"] + BYPASS_CURRENT_OFFSET) * d["output_voltage"], 1)
-        # 白天 PV 旁路模式（市電旁路 + 太陽能充電）load_percent 為 0 時同步估算負載
+        # 旁路模式（夜間旁路 / 白天 PV 旁路 / 市電充電旁路）負載與市電充電分離校正
         if isinstance(d, dict):
             cur_est_w = float(d.get('est_output_w', 0) or 0)
             load_pct = float(d.get('load_percent', 0) or 0)
             in_v = float(d.get('grid_voltage', 0) or 0)
             out_v = float(d.get('output_voltage', 0) or 0)
             inv_a = float(d.get('inv_charge_current', 0) or 0)
-            if cur_est_w <= 1.0 and load_pct == 0 and in_v > 80 and out_v > 80:
-                d['est_output_w'] = round((inv_a + 2.2) * out_v, 1)
+            batt_v = float(d.get('battery_voltage', 0) or 0)
+            chg_code = int(d.get('charge_mode_code', 0) or 0)
+            is_byp = bool(d.get('is_bypass', False)) or (load_pct == 0 and in_v > 80 and out_v > 80)
+
+            grid_chg_dc_a = 0.0
+            grid_chg_dc_w = 0.0
+            est_bypass_load_a = 0.0
+            est_grid_input_a = 0.0
+
+            if is_byp and in_v > 80 and out_v > 80:
+                is_grid_chg_active = (chg_code in (1, 2)) and (batt_v >= 51.8) and (inv_a >= 10.0)
+                if is_grid_chg_active:
+                    # 依實測校準（[04 ACP] 10% ≈ 25.5A DC、20% ≈ 40.6A DC）分離市電充電直流電流與旁路負載電流
+                    try:
+                        acp_pct = float(get_inverter_params().get("grid_charge_current_pct", "10") or 10.0)
+                    except Exception:
+                        acp_pct = 10.0
+                    cap_dc_a = max(10.0, min(80.0, 10.4 + 1.51 * acp_pct))
+                    grid_chg_dc_a = round(min(cap_dc_a, max(0.0, inv_a - 6.0)), 1)
+                    grid_chg_dc_w = round(grid_chg_dc_a * batt_v, 1)
+                    est_bypass_load_a = round(max(0.0, (inv_a - grid_chg_dc_a) + 2.2), 1)
+                    d['est_output_w'] = round(est_bypass_load_a * out_v, 1)
+                    # 市電總輸入電流 ≈ 旁路負載電流 + 充電器 AC 側電流（220V 分相輸入、效率 0.85）
+                    charger_ac_a = grid_chg_dc_w / (max(180.0, in_v * 2.0) * 0.85)
+                    est_grid_input_a = round(est_bypass_load_a + charger_ac_a, 1)
+                else:
+                    est_bypass_load_a = round(inv_a + 2.2, 1) if inv_a > 0 else 0.0
+                    est_grid_input_a = est_bypass_load_a
+                    if cur_est_w <= 1.0 and load_pct == 0:
+                        d['est_output_w'] = round((inv_a + 2.2) * out_v, 1)
+            d['grid_chg_dc_a'] = grid_chg_dc_a
+            d['grid_chg_dc_w'] = grid_chg_dc_w
+            d['est_bypass_load_a'] = est_bypass_load_a
+            d['est_grid_input_a'] = est_grid_input_a
+
             # 非旁路逆變模式下，GPLX6.3K 的 raw[29] 負載百分比對 220V/高瓦數負載（如電熱水器）常低報：
             # 當電池處於滿電浮充 (>=55.0V) 或重載壓降 (<=52.8V) 且 PV 功率明顯高於回報負載時，
             # 依能量守恆以 PV 實發功率 (×0.92 逆變效率) 與壓降補貼修正估算輸出功率，還原真實峰值。
-            elif not d.get('is_bypass', False):
+            if not is_byp:
                 pv_w = float(d.get('pv_power', 0) or 0)
-                batt_v = float(d.get('battery_voltage', 0) or 0)
                 if pv_w > cur_est_w and (batt_v >= 55.0 or (batt_v > 40.0 and batt_v <= 52.8)):
                     sag_assist = min(600.0, max(0.0, (52.8 - batt_v) * 180.0)) if (batt_v <= 52.5 and pv_w >= 700.0) else 0.0
                     adj_w = round(pv_w * 0.92 + sag_assist, 1)
@@ -3822,7 +3854,8 @@ def _parse_float(val):
 
 
 def _ingest_ecowitt_or_wu_params(params, source_ip=""):
-    """解析 Misol / Ecowitt (POST) 或 Wunderground (GET) 氣象站推送欄位。"""
+    """解析 Misol / Ecowitt (POST) 或 Wunderground / HP2000 PHP (GET) 氣象站推送欄位。"""
+    params = {str(k).lower(): v for k, v in (params or {}).items()}
     temp_c = _parse_float(params.get("tempc"))
     if temp_c is None:
         tf = _parse_float(params.get("tempf") or params.get("indoortempf"))
@@ -3838,11 +3871,11 @@ def _ingest_ecowitt_or_wu_params(params, source_ip=""):
         din = _parse_float(params.get("dailyrainin"))
         rain_daily_mm = (din * 25.4) if din is not None else 0.0
     solar_rad = _parse_float(params.get("solarradiation") or params.get("solar_radiation"))
-    uv = _parse_float(params.get("uv") or params.get("UV"))
+    uv = _parse_float(params.get("uv"))
 
     if temp_c is None and hum is None and solar_rad is None:
         return False
-    station_name = str(params.get("stationtype") or params.get("model") or "Misol").strip()[:28]
+    station_name = str(params.get("stationtype") or params.get("model") or params.get("id") or "Misol HP2000").strip()[:28]
     _set_weather_state(
         source="misol_push",
         source_label=f"📡 本地氣象站 ({station_name})",
@@ -4261,8 +4294,8 @@ def _start_lan_weather_push_server():
         port = int(cfg.get("weather_push_port", "8081") or 8081)
     except ValueError:
         port = 8081
-    if port <= 0 or port > 65535:
-        return
+    if port <= 0 or port > 65535 or port == 6500:
+        port = 8081
     lan_ip = _detect_lan_ipv4()
     if not lan_ip or lan_ip == "127.0.0.1":
         return
@@ -4273,13 +4306,16 @@ def _start_lan_weather_push_server():
 
         def _handle(self, raw_body=b""):
             parsed = urllib.parse.urlparse(self.path)
-            if parsed.path not in ("/api/weather/push", "/data/report", "/weatherstation/updateweatherstation.php"):
+            clean_path = parsed.path.rstrip("/")
+            client_ip = self.client_address[0]
+            if clean_path not in ("", "/api/weather/push", "/data/report") and not clean_path.endswith("updateweatherstation.php"):
+                print(f"[WeatherPush] 404 from {client_ip} path={self.path}", flush=True)
                 self.send_response(404)
                 self.end_headers()
                 return
-            client_ip = self.client_address[0]
             q = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=False))
             if not _verify_weather_push_auth(client_ip, q.get("token", "")):
+                print(f"[WeatherPush] 403 from {client_ip} path={clean_path}", flush=True)
                 self.send_response(403)
                 self.end_headers()
                 return
@@ -4287,10 +4323,11 @@ def _start_lan_weather_push_server():
                 body_str = raw_body.decode("utf-8", errors="ignore")
                 q.update(dict(urllib.parse.parse_qsl(body_str, keep_blank_values=False)))
             ok = _ingest_ecowitt_or_wu_params(q, source_ip=client_ip)
+            print(f"[WeatherPush] {client_ip} {clean_path} ok={ok} keys={list(q.keys())[:8]}", flush=True)
             self.send_response(200 if ok else 400)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.end_headers()
-            self.wfile.write(b"OK" if ok else b"NO_DATA")
+            self.wfile.write(b"success\n" if ok else b"NO_DATA\n")
 
         def do_GET(self):
             self._handle()

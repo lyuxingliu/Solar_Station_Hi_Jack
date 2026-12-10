@@ -2198,9 +2198,16 @@ function renderSystemFlow(d) {
     ? d.is_bypass
     : (gridV > 80 && outV > 80 && rawLoadPct === 0);
   const isGridChargingMode = (modeCode === 1 || modeCode === 2) || (modeStr.includes("市電") && !modeStr.includes("太陽能"));
-  const isGridCharging = isBypass && isGridChargingMode && invChgA > 0;
+  const gridChgDcA = Number(d.grid_chg_dc_a || 0);
+  const gridChgDcW = Number(d.grid_chg_dc_w || 0);
+  const isGridCharging = isBypass && isGridChargingMode && (invChgA > 0 || gridChgDcA > 0);
   const BYPASS_CURRENT_OFFSET = 2.2;
-  const adjBypassA = isBypass ? (invChgA + BYPASS_CURRENT_OFFSET) : 0;
+  const adjBypassA = isBypass
+    ? (Number(d.est_bypass_load_a || 0) > 0 ? Number(d.est_bypass_load_a) : (invChgA + BYPASS_CURRENT_OFFSET))
+    : 0;
+  const dispGridInputA = isBypass
+    ? (Number(d.est_grid_input_a || 0) > 0 ? Number(d.est_grid_input_a) : adjBypassA)
+    : invChgA;
   const bypassLoadW = isBypass ? (estW > 1 ? estW : (adjBypassA * outV)) : 0;
   const gridActive = (isBypass && gridV > 80) || (invChgA > 0 && gridV > 80);
 
@@ -2208,7 +2215,7 @@ function renderSystemFlow(d) {
   document.getElementById("flowGridFreq").textContent = t("flow.grid_freq", { val: gridHz.toFixed(1) });
   let gridStatusText = gridV > 80 ? t("flow.grid_standby") : t("flow.grid_offline");
   if (gridV > 80) {
-    if (isBypass && isGridChargingMode) gridStatusText = t("flow.grid_bypass_chg", { a: adjBypassA.toFixed(1) });
+    if (isBypass && isGridChargingMode) gridStatusText = t("flow.grid_bypass_chg", { a: dispGridInputA.toFixed(1) });
     else if (isBypass && invChgA > 0) gridStatusText = t("flow.grid_bypass_a", { a: adjBypassA.toFixed(1) });
     else if (isBypass) gridStatusText = t("flow.grid_bypass");
     else if (invChgA > 0) gridStatusText = t("flow.grid_chg", { a: invChgA });
@@ -2234,7 +2241,7 @@ function renderSystemFlow(d) {
   const loadActive = loadPct > 0 || estW > 0 || bypassLoadW > 0 || outV > 80;
   const loadWEl = document.getElementById("flowLoadW");
   if (isBypass) {
-    const bypassLabel = isGridChargingMode ? t("flow.load_bypass_est_chg") : t("flow.load_bypass_est");
+    const bypassLabel = t("flow.load_bypass_est");
     document.getElementById("flowLoadPct").textContent = bypassLoadW > 0 ? (bypassLoadW.toFixed(0) + " W") : t("flow.load_bypass_direct");
     const loadTxt = bypassLoadW > 0
       ? (bypassLabel + " " + adjBypassA.toFixed(1) + "A×" + outV.toFixed(0) + "V")
@@ -2264,9 +2271,11 @@ function renderSystemFlow(d) {
 
   const battStateEl = document.getElementById("flowBattState");
   const pvDcW = battV * ctrlChgA;
+  const totalBattChgW = pvDcW + gridChgDcW;
+  const totalBattChgA = ctrlChgA + gridChgDcA;
   if (isBypass) {
     if (ctrlChgA > 0 && isGridCharging) {
-      battStateEl.textContent = t("flow.batt_pv_grid_chg", { w: pvDcW.toFixed(0) });
+      battStateEl.textContent = t("flow.batt_pv_grid_chg", { w: totalBattChgW.toFixed(0) }) + (totalBattChgA > 0 ? ` (${totalBattChgA.toFixed(0)}A)` : "");
       battStateEl.style.fill = "#22c55e";
       setFlowLine("lineBatt", "fwd", "#22c55e");
     } else if (ctrlChgA > 0) {
@@ -2274,7 +2283,7 @@ function renderSystemFlow(d) {
       battStateEl.style.fill = "#22c55e";
       setFlowLine("lineBatt", "fwd", "#22c55e");
     } else if (isGridCharging) {
-      battStateEl.textContent = t("flow.batt_grid_chg");
+      battStateEl.textContent = gridChgDcW > 0 ? `${t("flow.batt_grid_chg")} ${gridChgDcW.toFixed(0)}W (${gridChgDcA.toFixed(0)}A)` : t("flow.batt_grid_chg");
       battStateEl.style.fill = "#22c55e";
       setFlowLine("lineBatt", "fwd", "#22c55e");
     } else {
