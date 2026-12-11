@@ -83,6 +83,19 @@ app.secret_key = get_secret_key()
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SECURE"] = SESSION_COOKIE_SECURE
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024  # 2 MB 請求體積上限，防止大封包 DoS
+
+
+@app.errorhandler(413)
+def _handle_413(_err):
+    return jsonify({"ok": False, "error": "請求內容過大（上限 2 MB）"}), 413
+
+
+@app.errorhandler(500)
+def _handle_500(_err):
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False, "error": "伺服器內部錯誤，請稍後再試"}), 500
+    return "Internal Server Error", 500
 
 _auth_rate_hits = {}
 _auth_rate_lock = threading.Lock()
@@ -433,13 +446,15 @@ def init_db():
             status TEXT NOT NULL DEFAULT 'ok'
         )
     """)
-    # 建立預設管理者帳號 (預設 admin / admin1234)
+    # 建立預設管理者帳號（首次空資料庫自動產生隨機高強度密碼，避免硬編碼弱密碼）
     cur.execute("SELECT COUNT(*) FROM users")
     if cur.fetchone()[0] == 0:
+        init_pw = (os.environ.get("SOLAR_INIT_ADMIN_PASS") or "").strip() or secrets.token_urlsafe(12)
         cur.execute(
             "INSERT INTO users (username, password_hash, email) VALUES (?, ?, ?)",
-            ("admin", generate_password_hash("admin1234"), "admin@example.com")
+            ("admin", generate_password_hash(init_pw), "admin@example.com")
         )
+        print(f"[INIT] Created initial admin account (username: admin, temp password: {init_pw}) — please change immediately after login!", flush=True)
     for k, v in DEFAULT_SETTINGS.items():
         cur.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
     cur.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", ("app_alert_token", secrets.token_hex(16)))
@@ -3580,6 +3595,8 @@ def api_param_preset_apply(pid):
 @app.route("/api/param_presets/import", methods=["POST"])
 @login_required
 def api_param_presets_import():
+    if _record_rate_hit(f"preset_imp:{_get_client_ip()}", limit=10, window=60):
+        return jsonify({"ok": False, "error": "匯入過於頻繁，請稍後再試"}), 429
     payload = request.get_json(silent=True) or {}
     items = payload.get("presets")
     if not isinstance(items, list) or not items:
@@ -3737,12 +3754,15 @@ def api_backups_list():
 @app.route("/api/backups/create", methods=["POST"])
 @login_required
 def api_backups_create():
+    if _record_rate_hit(f"bak_create:{_get_client_ip()}", limit=3, window=60):
+        return jsonify({"ok": False, "error": "備份請求過於頻繁，請 1 分鐘後再試"}), 429
     user = session.get("username", "admin")
     try:
         fname, size_kb = create_db_backup(actor=user)
         return jsonify({"ok": True, "filename": fname, "size_kb": size_kb, "message": f"備份成功：{fname} ({size_kb} KB)"})
     except Exception as e:
-        return jsonify({"ok": False, "error": f"備份失敗：{e}"}), 500
+        print(f"[Backup] create failed: {e}", flush=True)
+        return jsonify({"ok": False, "error": "建立備份失敗，請檢查主機磁碟空間與權限"}), 500
 
 
 @app.route("/api/backups/download/<filename>")
@@ -4170,10 +4190,11 @@ def _fetch_misol_pull(ip):
     if not ok_ip:
         return False
 
-    # 1. Ecowitt GW1100/GW2000/HP2550 HTTP JSON API
+    # 1. Ecowitt GW1100/GW2000/HP2550 HTTP JSON API（禁用重導向防 SSRF）
+    _no_redir = urllib.request.build_opener(_NoRedirectHandler())
     try:
         req = urllib.request.Request(f"http://{ip}/get_livedata_info", headers={"User-Agent": "SolarMonitor/1.0"})
-        with urllib.request.urlopen(req, timeout=2.5) as resp:
+        with _no_redir.open(req, timeout=2.5) as resp:
             raw_json = json.loads(resp.read(65536).decode("utf-8", errors="ignore"))
         if isinstance(raw_json, dict) and ("common_list" in raw_json or "rain" in raw_json):
             cmap = {str(x.get("id")): x.get("val") for x in (raw_json.get("common_list") or []) if isinstance(x, dict)}
@@ -4199,10 +4220,10 @@ def _fetch_misol_pull(ip):
     except Exception:
         pass
 
-    # 2. Fine Offset / Misol WH2600/WH2650 livedata.htm
+    # 2. Fine Offset / Misol WH2600/WH2650 livedata.htm（禁用重導向防 SSRF）
     try:
         req = urllib.request.Request(f"http://{ip}/livedata.htm", headers={"User-Agent": "SolarMonitor/1.0"})
-        with urllib.request.urlopen(req, timeout=2.5) as resp:
+        with _no_redir.open(req, timeout=2.5) as resp:
             html_txt = resp.read(65536).decode("utf-8", errors="ignore")
         vals = dict(re.findall(r'name="([^"]+)"[^>]*value="([^"]*)"', html_txt))
         if vals:
@@ -4272,7 +4293,7 @@ def _fetch_davis_pull(ip):
         return False
     try:
         req = urllib.request.Request(f"http://{ip}/v1/current_conditions", headers={"User-Agent": "SolarMonitor/1.0"})
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
+        with urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=3.0) as resp:
             j = json.loads(resp.read(65536).decode("utf-8", errors="ignore"))
         conds = (j.get("data") or {}).get("conditions") or []
         for c in conds:
@@ -4333,8 +4354,9 @@ def _fetch_open_meteo(lat, lon, is_fallback=False):
         )
         return True
     except Exception as e:
+        print(f"[Weather] Open-Meteo error: {e}", flush=True)
         with weather_lock:
-            weather_state["last_error"] = f"Open-Meteo 連線失敗：{e}"
+            weather_state["last_error"] = "Open-Meteo 氣象服務暫時無法連線"
         return False
 
 
@@ -4432,6 +4454,8 @@ def api_weather_push():
 @login_required
 def api_dtu_ping():
     import subprocess
+    if _record_rate_hit(f"dtu_ping:{_get_client_ip()}", limit=10, window=60):
+        return jsonify({"ok": False, "error": "測試過於頻繁，請稍後再試"}), 429
     cfg = get_all_settings()
     payload = request.get_json(silent=True) or {}
     ip_str = str(payload.get("dtu_ip") or cfg.get("dtu_ip") or "").strip()
@@ -4482,6 +4506,8 @@ def api_weather_get():
 @app.route("/api/weather/refresh", methods=["POST"])
 @login_required
 def api_weather_refresh():
+    if _record_rate_hit(f"wx_ref:{_get_client_ip()}", limit=6, window=60):
+        return jsonify({"ok": False, "error": "氣象更新過於頻繁，請稍後再試"}), 429
     cfg = get_all_settings()
     ok = update_weather(cfg, force=True)
     snap = get_weather_snapshot()
@@ -4511,6 +4537,10 @@ def _start_lan_weather_push_server():
             parsed = urllib.parse.urlparse(self.path)
             clean_path = parsed.path.rstrip("/")
             client_ip = self.client_address[0]
+            if _record_rate_hit(f"wpush_lan:{client_ip}", limit=20, window=60):
+                self.send_response(429)
+                self.end_headers()
+                return
             if clean_path not in ("", "/api/weather/push", "/data/report") and not clean_path.endswith("updateweatherstation.php"):
                 print(f"[WeatherPush] 404 from {client_ip} path={self.path}", flush=True)
                 self.send_response(404)
