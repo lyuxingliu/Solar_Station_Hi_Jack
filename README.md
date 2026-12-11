@@ -102,14 +102,14 @@
 
 - **Linux / macOS**：
   ```bash
-  git clone <你的倉庫網址> /opt/solar_web
+  git clone https://github.com/lyuxingliu/Solar_Station_Hi_Jack.git /opt/solar_web
   cd /opt/solar_web
   python3 -m venv venv
   ./venv/bin/pip install -r requirements.txt
   ```
 - **Windows（PowerShell）**：
   ```powershell
-  git clone <你的倉庫網址> C:\solar_web
+  git clone https://github.com/lyuxingliu/Solar_Station_Hi_Jack.git C:\solar_web
   cd C:\solar_web
   python -m venv venv
   .\venv\Scripts\pip install -r requirements.txt
