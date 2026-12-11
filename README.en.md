@@ -241,7 +241,7 @@ server {
 
 ## 📖 First-Time Usage
 
-1. Open `https://your-domain/` and sign in with the default admin credentials (`admin` / `admin1234`).
+1. Open `https://your-domain/` and sign in as `admin` using the randomly generated temporary password printed in the startup log (`journalctl -u solar-web`), or set `SOLAR_INIT_ADMIN_PASS` before first launch.
 2. **Immediately change the password** (minimum 8 characters) in **System Settings** and set your admin email.
 3. Choose your preferred language (or keep **Auto**) in **System Settings → Display Language**, or customize translations by editing `i18n/*.json`.
 4. Read-only widget API:
@@ -258,3 +258,35 @@ server {
    ```
 2. Never expose Mosquitto port `1883` to the public internet (including public IPv6).
 3. Keep `web_host` bound to `127.0.0.1` and serve externally only through an HTTPS reverse proxy.
+
+---
+
+## 🤝 Requesting Support for Other Inverters (Packet Capture Guide)
+
+The RWB1 Wi-Fi DTU is a generic serial-to-MQTT bridge used across many hybrid inverters (e.g., **PowMr `POW-HVM6.2M-48V-N`**, Voltronic, SRNE, Modbus RTU variants). Even with the same DTU hardware, the underlying `b.co` payload format and parameter register map can differ by inverter model.
+
+If you would like a dedicated driver for your inverter model, please collect a **read-only packet capture** and open a **GitHub Issue**:
+
+> ⚠️ **Safety First**: Before protocol compatibility is confirmed, **do NOT enable auto-scheduling, Smart Supply, or remote parameter writes** to avoid writing to mismatched registers.
+
+### Step 1: Redirect RWB1 Traffic to Local Mosquitto (Read-Only)
+Follow **Section 5** above to configure RWB1 Wi-Fi, Mosquitto, and local DNS hijacking (leave all automated control switches disabled).
+
+### Step 2: Capture 3–5 Raw MQTT Packets
+Run the command below to capture raw packets across different operating states (ideally daytime solar generation, nighttime AC bypass, and AC grid charging):
+
+```bash
+mosquitto_sub -h 127.0.0.1 -p 1883 -t "dtu/#" -v -C 5 > inverter_capture.txt
+```
+
+### Step 3: Record Matching On-Screen / App Readings
+At the exact time of capture, note the real readings shown on your inverter LCD or vendor app so we can map every byte accurately:
+- **Model Info**: Brand, exact model (e.g., `POW-HVM6.2M-48V-N`), rated power (W), battery system voltage (24V/48V)
+- **AC Side**: Grid voltage (V) & frequency (Hz), AC output voltage (V) & frequency (Hz), load (%) or watts (W)
+- **DC & Solar**: Battery voltage (V), charge/discharge current (A), PV voltage (V) / current (A) / power (W), temperatures (°C)
+- **Active Modes**: Current output priority (`UTI`/`SOL`/`SBU`) and charge priority (`01`/`02`/`03`)
+- **(Optional, for Remote R/W)**: The parameter menu table from your inverter manual (e.g., `[00]`–`[31]`)
+
+### Step 4: Redact Your DTU ID & Open a GitHub Issue
+1. Before sharing, replace your personal `dtu/<YOUR_REAL_DTU_ID>/...` in `inverter_capture.txt` with `YOUR_DTU_ID`.
+2. Open a new ticket under **[GitHub Issues](https://github.com/lyuxingliu/Solar_Station_Hi_Jack/issues)** with your inverter model, redacted packet capture, and Step 3 readings so we can build a matching driver!
