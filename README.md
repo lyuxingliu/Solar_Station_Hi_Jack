@@ -6,6 +6,27 @@
 
 ---
 
+## 📸 實機上線畫面
+
+### 儀表板即時數據與發電指標（桌機版）
+![儀表板即時數據卡片](docs/screenshots/dashboard-metrics.png)
+
+### 30 天歷史曲線（支援滾輪縮放、拖曳平移與指標切換）
+![30 天歷史曲線](docs/screenshots/history-chart.png)
+
+### 削峰填谷電費紀錄與划算度分析
+![削峰填谷電費與 ROI 分析](docs/screenshots/tou-cost-analysis.jpg)
+
+### 逆變器全參數遠端讀寫（免原廠 App）
+![逆變器參數遠端設定](docs/screenshots/inverter-params.png)
+
+### 手機版響應式儀表板與動態能源流向圖（支援左右滑動切分頁）
+<p align="center">
+  <img src="docs/screenshots/mobile-dashboard.jpg" alt="手機版系統儀表板與動態能源流向圖" width="320">
+</p>
+
+---
+
 ## ✨ 主要功能
 
 - **完全本地離線運作**：攔截 RWB1 採集器 MQTT 流量至自架 Broker，不依賴原廠雲端伺服器與 App。

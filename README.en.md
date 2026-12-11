@@ -6,6 +6,27 @@ A completely local, cloud-free monitoring and control web console for **GPLX6.3K
 
 ---
 
+## 📸 Live Screenshots
+
+### Real-Time Dashboard Telemetry & PV Potential Metrics (Desktop)
+![Dashboard Telemetry Metrics](docs/screenshots/dashboard-metrics.png)
+
+### 30-Day History Chart (Zoom, Pan & Metric Toggles)
+![30-Day History Chart](docs/screenshots/history-chart.png)
+
+### TOU Charging / Discharging & ROI Cost Analysis
+![TOU Cost & ROI Analysis](docs/screenshots/tou-cost-analysis.jpg)
+
+### Full Remote Inverter Parameter Configuration (No Vendor App Required)
+![Inverter Parameter Settings](docs/screenshots/inverter-params.png)
+
+### Responsive Mobile Dashboard & Real-Time Energy Flow (Swipeable Tabs)
+<p align="center">
+  <img src="docs/screenshots/mobile-dashboard.jpg" alt="Mobile Dashboard and Energy Flow" width="320">
+</p>
+
+---
+
 ## ✨ Key Features
 
 - **100% Local & Cloud-Free**: Intercepts RWB1 MQTT packets on your LAN — no vendor cloud servers or proprietary mobile app required.
