@@ -4,14 +4,26 @@ All notable changes to **Solar_Station_Hi_Jack** are documented in this file.
 
 ---
 
-## [2026-12-10] — 本地氣象站（Misol / Davis）與 Open-Meteo 整合、太陽輻射發電量推估
+## [2026-12-11] — 全站 16 項資安清單深度健檢與強化
+
+### 🔒 安全性強化 (Security)
+- **移除初始化硬編碼弱密碼**：空資料庫首次建表時改以 `secrets.token_urlsafe(12)` 動態產生高強度隨機初始密碼（或讀取 `SOLAR_INIT_ADMIN_PASS`），不再寫死預設密碼。
+- **全面阻擋氣象站拉取 SSRF 重導向**：`_fetch_misol_pull()` 與 `_fetch_davis_pull()` 全面改用 `_NoRedirectHandler()`，防止惡意區網裝置以 HTTP 302 重導向探測內網或保留位址。
+- **補齊全域請求大小上限與關鍵 API 防刷限流**：設定 `MAX_CONTENT_LENGTH = 2 MB` 與統一 `413 / 500` 安全錯誤處理器；為設定檔匯入、建立備份、採集器 Ping、氣象強制刷新及區網 8081 HTTP 推送伺服器加上滑動視窗速率限制，並移除回傳 JSON 中的內部例外細節。
+
+---
+
+## [2026-12-10] — 本地氣象站（Misol / WeeWX MQTT / Davis）、日出日落、採集器診斷與市電充電流向校正
 
 ### ✨ 新增功能 (Added)
-- **儀表板「現場氣象資訊」列**：即時顯示天氣狀況、氣溫（°C）、相對濕度（%）、今日雨量／降雨率（mm）與太陽輻射（W/m²），並標示目前資料來源與更新時間。
+- **儀表板「現場氣象資訊」列與離線日出／日落**：即時顯示天氣狀況、氣溫（°C）、相對濕度（%）、今日雨量／降雨率（mm）、太陽輻射（W/m²），以及以 NOAA 天文公式免連網計算之當日**日出／日落時間**（支援 5 國語系）。
 - **系統設定「🌦️ 氣象站與開放氣象設定」**：
-  - 支援 **Misol / Ecowitt / Fine Offset**（同時支援主動拉取 JSON / `livedata.htm` / TCP 45000 及內建區網 HTTP 推送接收器 `/api/weather/push`，相容 WS View Plus `Customized` 推送）、**Davis WeatherLink Live**（`/v1/current_conditions`）與 **Open-Meteo 開放氣象 API**。
-  - 若未設定氣象站 IP 或本地氣象站離線超過 15 分鐘，自動無縫切換至 Open-Meteo 備援。
+  - 支援 **MQTT 氣象訂閱**（相容 WeeWX `weewx-mqtt` `weather/loop` 及可自訂 MQTT 主題，可與既有 WeeWX 共享 HP2000 數據不搶連線）、**Misol HP1000/HP2000 EasyWeather（UDP 6000 / TCP 6500）**、**Misol / Ecowitt（JSON / `livedata.htm` / TCP 45000 / 區網 HTTP 推送）**、**Davis WeatherLink Live** 與 **Open-Meteo 開放氣象 API**（未設定或離線逾 15 分鐘自動備援）。
 - **太陽輻射實測值導入預估可發電量模型**：`_estimate_mppt_potential_and_eff()` 優先採用氣象站／Open-Meteo 的即時太陽輻射（W/m²）結合氣溫模組熱衰減係數推估當下全力可發電量（Wh）與真實 MPPT 效率，無輻射數據時自動退回原本 Vmp/Voc 模型。
+- **RWB1 採集器區網 IP 設定與一鍵連線診斷**：於「☀️ 系統硬體參數」新增 `RWB1 採集器區網 IP` 欄位與 `📡 測試採集器連線` 按鈕（同步檢測 Ping 延遲與 MQTT 封包存活狀態）。
+
+### 🐛 問題修復 (Fixed)
+- **市電充電與家庭負載分離校正**：依電表實測校準，於市電充電旁路模式下（含 `4~10A` 恆壓尾段充電）正確分離市電對電池直流充電電流與旁路家庭負載，修正先前流向圖家庭負載虛高、市電輸入電流倍增與儲能電池未計入市電充電功率的問題。
 
 ---
 
