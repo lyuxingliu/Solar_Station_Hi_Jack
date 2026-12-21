@@ -1,0 +1,45 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: solar-mosquitto
+    restart: unless-stopped
+    ports:
+      # Security note: Avoid exposing port 1883 to the public internet.
+      # Strongly recommended: bind only to your LAN IPv4 (e.g. "<YOUR_LAN_IPV4>:1883:1883")
+      # and restrict access to your RWB1 DTU IP via host firewall.
+      - "1883:1883"
+    volumes:
+      - ./docker/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto_data:/mosquitto/data
+      - mosquitto_log:/mosquitto/log
+
+  solar-web:
+    build: .
+    image: solar-station-hi-jack:latest
+    container_name: solar-web
+    restart: unless-stopped
+    depends_on:
+      - mosquitto
+    environment:
+      - TZ=Asia/Taipei
+      - SOLAR_MQTT_HOST=mosquitto
+      - SOLAR_MQTT_PORT=1883
+      - SOLAR_WEB_HOST=0.0.0.0
+      - SOLAR_WEB_PORT=8080
+      # Optional: pre-define initial admin password before first database creation
+      # - SOLAR_INIT_ADMIN_PASS=CHANGE_ME_STRONG_PASSWORD
+    ports:
+      # Keep bound to 127.0.0.1 behind an HTTPS reverse proxy (recommended).
+      # For direct LAN-only HTTP testing, change to "8080:8080" and set
+      # "session_cookie_secure": false in config.json.
+      - "127.0.0.1:8080:8080"
+      # Optional: uncomment if using a local weather station HTTP push (default port 8081)
+      # - "8081:8081"
+    volumes:
+      # Mount project directory to /opt/solar_web so config.json, solar_data.db,
+      # .secret_key, .widget_token, backups/, static/, templates/, and i18n/ persist together.
+      - ./:/opt/solar_web
+
+volumes:
+  mosquitto_data:
+  mosquitto_log:

@@ -64,15 +64,119 @@ A completely local, cloud-free monitoring and control web console for **GPLX6.3K
 
 ## 📋 Requirements
 
+- **Deployment**: Supports **Docker / Docker Compose v2** (recommended) or **native OS installation**.
 - **OS**: Any Linux distribution supporting Python 3.8+ (Debian / Ubuntu / Raspberry Pi OS / Fedora / Rocky / AlmaLinux / Arch), or macOS / Windows.
-- **Python**: 3.8+ with `venv` and built-in `sqlite3`.
-- **MQTT Broker**: Eclipse Mosquitto.
+- **Docker (Option A)**: Docker Engine with Docker Compose v2 (`docker compose`).
+- **Python (Option B native)**: 3.8+ with `venv` and built-in `sqlite3`.
+- **MQTT Broker**: Eclipse Mosquitto (bundled automatically when using Docker Compose).
 - **Local DNS**: Router or local DNS (OpenWrt / AdGuard Home / Pi-hole / dnsmasq) to redirect the RWB1 cloud MQTT domain to your host's LAN IP.
 - **Reverse Proxy (Recommended)**: Nginx, Apache2, or Caddy with HTTPS (Let's Encrypt).
 
 ---
 
 ## 🚀 Installation
+
+> 💡 Both **Docker deployment** and **native OS installation (Ubuntu / Linux / macOS / Windows)** are supported. Choose the option that best fits your environment.
+
+### Option A: Docker / Docker Compose Deployment (Recommended)
+
+The repository includes [Dockerfile](Dockerfile), [docker-compose.yml](docker-compose.yml), [.dockerignore](.dockerignore), and [docker/mosquitto/mosquitto.conf](docker/mosquitto/mosquitto.conf) to launch both the **Mosquitto MQTT Broker** and the **Flask Web & Control Engine** together.
+
+#### A.1 Install Docker & Docker Compose
+Install Docker Engine and the Compose plugin (Debian / Ubuntu example):
+```bash
+sudo apt update && sudo apt install -y git ca-certificates curl
+curl -fsSL https://get.docker.com | sh
+sudo usermod -aG docker <YOUR_LINUX_USER>   # log out and back in to apply
+docker compose version
+```
+
+#### A.2 Clone the Repository & Create `config.json`
+```bash
+git clone https://github.com/lyuxingliu/Solar_Station_Hi_Jack.git /opt/solar_web
+cd /opt/solar_web
+cp config.example.json config.json
+chmod 600 config.json
+```
+Edit `config.json`:
+- `dtu_id`: Your 20-digit RWB1 DTU ID (you can start the stack first, capture it in Step A.5, update `config.json`, and restart).
+- `site_domain`: Your public domain name (e.g., `solar.example.com`).
+- `session_cookie_secure`: Keep `true` behind an HTTPS reverse proxy; **set to `false` only when testing over plain LAN HTTP** (`http://<YOUR_LAN_IPV4>:8080`), otherwise login sessions will not persist.
+- `mqtt_host` / `web_host`: Already overridden in `docker-compose.yml` via `SOLAR_MQTT_HOST=mosquitto` and `SOLAR_WEB_HOST=0.0.0.0`.
+
+> 💡 Optional: generate a widget API token for `/api/widget`:
+> ```bash
+> python3 -c "import secrets; print(secrets.token_hex(16))" > .widget_token
+> chmod 600 .widget_token
+> ```
+
+#### A.3 Set Permissions & Start the Stack
+The container runs as non-root user `solar` (UID `1000` / GID `1000`). Ensure `/opt/solar_web` is writable by UID/GID `1000`:
+```bash
+sudo chown -R 1000:1000 /opt/solar_web
+docker compose up -d --build
+```
+> For direct LAN-only HTTP testing, change `solar-web`'s port mapping in `docker-compose.yml` from `"127.0.0.1:8080:8080"` to `"8080:8080"` (and set `"session_cookie_secure": false` in `config.json`). Uncomment `"8081:8081"` if using a local weather station HTTP push.
+
+#### A.4 Retrieve the Initial Admin Password & Inspect Logs
+```bash
+docker compose logs -f solar-web
+```
+On first launch, a randomly generated strong temporary password for `admin` is printed in the logs (or pre-configure it via `SOLAR_INIT_ADMIN_PASS` in `docker-compose.yml`). Change it immediately after signing in.
+
+#### A.5 Complete RWB1 Setup, Local DNS Hijacking & Verify Telemetry
+Follow **Option B → Sections 5.1 and 5.3** below to provision the RWB1 Wi-Fi DTU and redirect `<RWB1_CLOUD_MQTT_DOMAIN>` to `<YOUR_LAN_IPV4>` (skip installing Mosquitto on the host). Verify incoming MQTT packets inside the Mosquitto container:
+```bash
+docker compose exec mosquitto mosquitto_sub -h 127.0.0.1 -t '#' -v
+```
+Copy the 20-digit DTU ID from the topic into `config.json`, then restart `solar-web`:
+```bash
+docker compose restart solar-web
+```
+
+#### A.6 Common Docker Commands & Standalone `Dockerfile` Usage
+```bash
+# Check container status
+docker compose ps
+
+# Follow logs
+docker compose logs -f solar-web
+docker compose logs -f mosquitto
+
+# Pull updates and rebuild
+git pull
+docker compose up -d --build
+
+# Restart web app after editing config.json
+docker compose restart solar-web
+
+# Stop stack (preserves named volumes and SQLite data)
+docker compose down
+```
+
+If you already run an external Mosquitto broker, you can build and run [Dockerfile](Dockerfile) standalone:
+```bash
+docker build -t solar-station-hi-jack:latest .
+docker run -d --name solar-web \
+  --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  -e TZ=Asia/Taipei \
+  -e SOLAR_MQTT_HOST=<EXTERNAL_MQTT_HOST> \
+  -e SOLAR_MQTT_PORT=1883 \
+  -e SOLAR_WEB_HOST=0.0.0.0 \
+  -e SOLAR_WEB_PORT=8080 \
+  -v /opt/solar_web:/opt/solar_web \
+  solar-station-hi-jack:latest
+```
+
+#### A.7 Docker Network & Security Notes
+- **Never expose port `1883` to the public internet (including public IPv6)**: Bind `"<YOUR_LAN_IPV4>:1883:1883"` in `docker-compose.yml` and restrict access to `<RWB1_STATIC_LAN_IP>` on `1883/tcp`.
+- **Docker firewall caveat**: Published Docker ports can bypass host `ufw` rules; enforce source-IP filtering via the `DOCKER-USER` iptables chain or your upstream router firewall.
+- **HTTPS in production**: Keep `"127.0.0.1:8080:8080"` and expose the web UI externally only behind an HTTPS reverse proxy (**Section 7** below).
+
+---
+
+### Option B: Native OS Installation (Ubuntu / Debian / Linux / macOS / Windows)
 
 ### 1. Install System Packages
 
@@ -241,7 +345,7 @@ server {
 
 ## 📖 First-Time Usage
 
-1. Open `https://your-domain/` and sign in as `admin` using the randomly generated temporary password printed in the startup log (`journalctl -u solar-web`), or set `SOLAR_INIT_ADMIN_PASS` before first launch.
+1. Open `https://your-domain/` and sign in as `admin` using the randomly generated temporary password printed in the startup log (`docker compose logs solar-web` for Docker, or `journalctl -u solar-web` for systemd), or set `SOLAR_INIT_ADMIN_PASS` before first launch.
 2. **Immediately change the password** (minimum 8 characters) in **System Settings** and set your admin email.
 3. Choose your preferred language (or keep **Auto**) in **System Settings → Display Language**, or customize translations by editing `i18n/*.json`.
 4. Read-only widget API:

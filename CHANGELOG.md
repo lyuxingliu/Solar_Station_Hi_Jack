@@ -4,6 +4,14 @@ All notable changes to **Solar_Station_Hi_Jack** are documented in this file.
 
 ---
 
+## [2026-12-21] — Docker / Docker Compose 部署支援與雙語說明文件
+
+### ✨ 新增功能 (Added)
+- **新增 Docker 部署檔案**：補齊 [Dockerfile](Dockerfile)、[docker-compose.yml](docker-compose.yml)、[.dockerignore](.dockerignore) 與去識別化之 [docker/mosquitto/mosquitto.conf](docker/mosquitto/mosquitto.conf)，支援一鍵啟動 `eclipse-mosquitto:2` 與非 root（UID/GID `1000`）`solar-web` 容器。
+- **新增雙語 Docker 安裝與使用說明**：於 [README.md](README.md) 與 [README.en.md](README.en.md) 新增 **方式 A：Docker / Docker Compose 部署（推薦）**（含獨立 `Dockerfile` 範例、常見維運指令、臨時密碼查詢與網路資安提醒），並完整保留原有 Ubuntu / Linux / macOS / Windows 原生安裝步驟。
+
+---
+
 ## [2026-12-11] — 全站 16 項資安清單深度健檢與強化
 
 ### 🔒 安全性強化 (Security)

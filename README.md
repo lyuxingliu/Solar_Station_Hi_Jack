@@ -64,15 +64,119 @@
 
 ## 📋 環境需求
 
+- **部署方式**：支援 **Docker / Docker Compose v2**（推薦）或**原生系統安裝**。
 - **作業系統**：任何支援 Python 3.8+ 的 Linux 發行版（Debian / Ubuntu / Raspberry Pi OS / Fedora / Rocky / AlmaLinux / Arch 等），亦可於 macOS 或 Windows 執行。
-- **Python**：3.8 以上（含 `venv` 與 `sqlite3` 內建模組）。
-- **MQTT Broker**：Eclipse Mosquitto。
+- **Docker（選用，方式 A）**：Docker Engine 與 Docker Compose v2（內含 `docker compose` 指令）。
+- **Python（方式 B 原生安裝）**：3.8 以上（含 `venv` 與 `sqlite3` 內建模組）。
+- **MQTT Broker**：Eclipse Mosquitto（使用 Docker Compose 時將自動部署）。
 - **本地 DNS 攔截**：區網路由器或本地 DNS 伺服器（OpenWrt / AdGuard Home / Pi-hole / dnsmasq 等），將 RWB1 原廠 MQTT 網域指向本機區網 IP。
 - **HTTPS 反向代理（正式環境強烈建議）**：Nginx、Apache2 或 Caddy（搭配 Let's Encrypt 憑證）。
 
 ---
 
 ## 🚀 安裝步驟
+
+> 💡 本專案同時保留 **Docker 部署** 與 **原生系統安裝（Ubuntu / Linux / macOS / Windows）** 兩種方式，請依環境需求擇一即可。
+
+### 方式 A：Docker / Docker Compose 部署（推薦）
+
+專案已內建 [Dockerfile](Dockerfile)、[docker-compose.yml](docker-compose.yml)、[.dockerignore](.dockerignore) 與 [docker/mosquitto/mosquitto.conf](docker/mosquitto/mosquitto.conf)，可一鍵同時啟動 **Mosquitto MQTT Broker** 與 **Flask Web / 控制引擎**。
+
+#### A.1 安裝 Docker 與 Docker Compose
+請依作業系統安裝 Docker Engine 與 Compose 外掛（以 Debian / Ubuntu 為例）：
+```bash
+sudo apt update && sudo apt install -y git ca-certificates curl
+curl -fsSL https://get.docker.com | sh
+sudo usermod -aG docker <你的Linux使用者名稱>   # 登出後重新登入生效
+docker compose version
+```
+
+#### A.2 下載專案並建立 `config.json`
+```bash
+git clone https://github.com/lyuxingliu/Solar_Station_Hi_Jack.git /opt/solar_web
+cd /opt/solar_web
+cp config.example.json config.json
+chmod 600 config.json
+```
+編輯 `config.json`：
+- `dtu_id`：填入您的 RWB1 採集器 20 碼設備編號（可先啟動後從步驟 A.5 取得再填入並重啟）。
+- `site_domain`：可填入您的對外網域（例如 `solar.example.com`）。
+- `session_cookie_secure`：正式環境走 HTTPS 反向代理請維持 `true`；**若僅於區網純 HTTP（`http://<本機區網IPv4>:8080`）測試，請改為 `false`**，否則登入後無法保持 Session。
+- `mqtt_host` / `web_host`：`docker-compose.yml` 已透過環境變數覆寫為 `SOLAR_MQTT_HOST=mosquitto` 與 `SOLAR_WEB_HOST=0.0.0.0`，無需手動修改這兩項。
+
+> 💡 若需要使用 `/api/widget` 唯讀小工具 API，可於此步驟產生 `.widget_token`：
+> ```bash
+> python3 -c "import secrets; print(secrets.token_hex(16))" > .widget_token
+> chmod 600 .widget_token
+> ```
+
+#### A.3 設定目錄權限並啟動容器
+容器內預設以非 root 使用者 `solar`（UID `1000` / GID `1000`）執行，請確保專案目錄擁有寫入權限（供建立 `solar_data.db`、`.secret_key` 與 `backups/`）：
+```bash
+sudo chown -R 1000:1000 /opt/solar_web
+docker compose up -d --build
+```
+> 若您只需要區網 HTTP 直連測試，請先將 `docker-compose.yml` 中 `solar-web` 的 `ports` 從 `"127.0.0.1:8080:8080"` 調整為 `"8080:8080"`（並將 `config.json` 的 `session_cookie_secure` 設為 `false`）。若使用本地氣象站 HTTP 推送，可一併取消 `"8081:8081"` 的註解。
+
+#### A.4 查詢首次啟動臨時密碼與檢視日誌
+```bash
+docker compose logs -f solar-web
+```
+首次建立資料庫時，日誌會印出自動產生的 `admin` 高強度臨時密碼（亦可於首次啟動前在 `docker-compose.yml` 取消註解並設定 `SOLAR_INIT_ADMIN_PASS`）。登入後請立即修改密碼。
+
+#### A.5 搭配 RWB1 配網、DNS 劫持與封包驗證
+請依照下方「**方式 B → 第 5.1 節與第 5.3 節**」完成 RWB1 Wi-Fi 配網及區網 DNS 劫持（將 `<原廠MQTT網域>` 指向 `<本機區網IPv4>`），無需在宿主機額外安裝 Mosquitto。完成後於專案目錄執行以下指令驗證封包是否流入容器內的 Mosquitto：
+```bash
+docker compose exec mosquitto mosquitto_sub -h 127.0.0.1 -t '#' -v
+```
+將看到的 Topic 中 20 碼設備編號填入 `config.json` 的 `dtu_id` 後重啟：
+```bash
+docker compose restart solar-web
+```
+
+#### A.6 常用 Docker 維運指令與獨立 `Dockerfile` 範例
+```bash
+# 檢視容器狀態
+docker compose ps
+
+# 檢視即時日誌
+docker compose logs -f solar-web
+docker compose logs -f mosquitto
+
+# 更新程式碼並重建啟動
+git pull
+docker compose up -d --build
+
+# 僅重啟服務（修改 config.json 後）
+docker compose restart solar-web
+
+# 停止服務（保留資料卷與 SQLite 資料庫）
+docker compose down
+```
+
+若您已有獨立的 Mosquitto Broker，亦可單獨使用 [Dockerfile](Dockerfile) 建置並執行 `solar-web`（請替換佔位符）：
+```bash
+docker build -t solar-station-hi-jack:latest .
+docker run -d --name solar-web \
+  --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  -e TZ=Asia/Taipei \
+  -e SOLAR_MQTT_HOST=<外部MQTT主機IP> \
+  -e SOLAR_MQTT_PORT=1883 \
+  -e SOLAR_WEB_HOST=0.0.0.0 \
+  -e SOLAR_WEB_PORT=8080 \
+  -v /opt/solar_web:/opt/solar_web \
+  solar-station-hi-jack:latest
+```
+
+#### A.7 Docker 網路與資安提醒
+- **切勿將 `1883` 埠暴露至公網（含公網 IPv6）**：建議於 `docker-compose.yml` 將 `"1883:1883"` 改為 `"<本機區網IPv4>:1883:1883"`，並搭配宿主機防火牆僅放行 `<RWB1固定區網IP>` 連入 `1883/tcp`。
+- **注意 Docker 與 UFW 的繞過行為**：Docker 發布的連接埠預設可能繞過 `ufw` 規則；限制來源 IP 時，除了綁定區網 IPv4，建議透過 `DOCKER-USER` iptables 鏈或上游路由器防火牆管控。
+- **Web 服務對外存取**：正式環境請維持 `"127.0.0.1:8080:8080"`，並依下方「**第 7 節**」設定 HTTPS 反向代理（Nginx / Apache2 / Caddy）。
+
+---
+
+### 方式 B：原生系統安裝（Ubuntu / Debian / Linux / macOS / Windows）
 
 ### 1. 安裝系統相依套件
 
@@ -287,7 +391,7 @@ server {
 
 ### 首次登入
 1. 開啟瀏覽器前往 `https://你的網域/`（或純 HTTP 測試時為 `http://<主機IP>:8080/`，需先於 `config.json` 將 `session_cookie_secure` 設為 `false`）。
-2. 首次啟動會自動建立管理者帳號 `admin`，並**動態產生一組高強度隨機臨時密碼**印於本機啟動日誌（`journalctl -u solar-web`），亦可於首次啟動前透過環境變數 `SOLAR_INIT_ADMIN_PASS` 指定。
+2. 首次啟動會自動建立管理者帳號 `admin`，並**動態產生一組高強度隨機臨時密碼**印於本機啟動日誌（Docker 為 `docker compose logs solar-web`，systemd 為 `journalctl -u solar-web`），亦可於首次啟動前透過環境變數 `SOLAR_INIT_ADMIN_PASS` 指定。
 3. **請務必立即於「帳號與系統設定」分頁修改密碼**（至少 8 碼），並設定管理者 Email（供忘記密碼使用）。
 
 ### 各分頁功能簡介
