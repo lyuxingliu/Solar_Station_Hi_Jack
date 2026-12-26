@@ -1634,12 +1634,27 @@ def evaluate_alerts(data, cfg):
     return alerts
 
 # ================= 登入驗證與寄信 =================
+def _calc_pw_sig(password_hash):
+    key = str(app.secret_key or "").encode("utf-8")
+    msg = str(password_hash or "").encode("utf-8")
+    return hmac.new(key, msg, "sha256").hexdigest()[:24]
+
+
 def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
         if "user_id" not in session:
             if request.path.startswith("/api/"):
                 return jsonify({"ok": False, "error": "未登入"}), 401
+            return redirect(url_for("login"))
+        pw_sig = session.get("pw_sig")
+        conn = get_db()
+        row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (session["user_id"],)).fetchone()
+        conn.close()
+        if not row or (pw_sig and not hmac.compare_digest(pw_sig, _calc_pw_sig(row["password_hash"]))):
+            session.clear()
+            if request.path.startswith("/api/"):
+                return jsonify({"ok": False, "error": "登入狀態已失效，請重新登入"}), 401
             return redirect(url_for("login"))
         return f(*args, **kwargs)
     return decorated
@@ -1743,6 +1758,7 @@ def login():
         session.permanent = True
         session["user_id"] = user["id"]
         session["username"] = user["username"]
+        session["pw_sig"] = _calc_pw_sig(user["password_hash"])
         session["csrf_token"] = secrets.token_hex(32)
         return redirect(url_for("index"))
     return render_template("login.html", error="帳號或密碼錯誤", csrf_token=_get_csrf_token(), ui_language=ui_lang)
@@ -1763,7 +1779,7 @@ def forgot_password():
     ).fetchone()
     if not user:
         conn.close()
-        return jsonify({"ok": False, "error": "帳號與註冊信箱不符"}), 400
+        return jsonify({"ok": True, "message": "若帳號與註冊信箱相符，新密碼已寄送至您的信箱"})
 
     alphabet = string.ascii_letters + string.digits
     new_pw = "".join(secrets.choice(alphabet) for _ in range(14))
@@ -1773,7 +1789,7 @@ def forgot_password():
     except Exception as e:
         conn.close()
         print("forgot_password SMTP error:", e)
-        return jsonify({"ok": False, "error": "寄信失敗，請聯絡管理員檢查 SMTP 設定"}), 500
+        return jsonify({"ok": False, "error": "寄信服務暫時無法使用，請聯絡管理員檢查 SMTP 設定"}), 500
 
     conn.execute(
         "UPDATE users SET password_hash = ? WHERE id = ?",
@@ -1781,8 +1797,8 @@ def forgot_password():
     )
     conn.commit()
     conn.close()
-    add_log("帳號安全", f"使用者 {username} 透過 Email 重設密碼")
-    return jsonify({"ok": True, "message": f"新密碼已寄送至 {email}"})
+    add_log("帳號安全", f"使用者 {username} 透過 Email 重設登入憑證")
+    return jsonify({"ok": True, "message": "若帳號與註冊信箱相符，新密碼已寄送至您的信箱"})
 
 @app.route("/")
 @login_required
@@ -2789,10 +2805,12 @@ def api_change_password():
         conn.close()
         return jsonify({"ok": False, "error": "原密碼錯誤"}), 400
 
-    conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (generate_password_hash(new_pw), user["id"]))
+    new_hash = generate_password_hash(new_pw)
+    conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, user["id"]))
     conn.commit()
     conn.close()
     new_csrf = secrets.token_hex(32)
+    session["pw_sig"] = _calc_pw_sig(new_hash)
     session["csrf_token"] = new_csrf
     add_log(user["username"], "已修改登入密碼")
     return jsonify({"ok": True, "message": "密碼已更新", "csrf_token": new_csrf})
@@ -3533,7 +3551,7 @@ def api_param_preset_apply(pid):
     target_changes = {}
     for k, v in preset_params.items():
         # 安全保護：套用設定檔時永遠略過 [20] 波特率以免中斷通訊
-        if k == "baud_rate":
+        if k in ("baud_rate", "comm_baudrate"):
             continue
         if k in DEFAULT_INVERTER_PARAMS:
             val_str = str(v).strip()
@@ -3611,7 +3629,7 @@ def api_param_presets_import():
         params = item.get("params")
         if not name or not isinstance(params, dict):
             continue
-        clean_p = {k: str(v).strip() for k, v in params.items() if k in DEFAULT_INVERTER_PARAMS and k != "baud_rate"}
+        clean_p = {k: str(v).strip() for k, v in params.items() if k in DEFAULT_INVERTER_PARAMS and k not in ("baud_rate", "comm_baudrate")}
         if not clean_p:
             continue
         conn.execute(
@@ -3830,8 +3848,16 @@ def _validate_lan_station_ip(ip_str):
         ip_obj = ipaddress.ip_address(s)
     except ValueError:
         return False, "氣象站 IP 格式無效，請輸入正確的區網 IPv4 位址"
-    if ip_obj.version != 4 or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
-        return False, "氣象站 IP 必須為有效的區網 IPv4 位址（不可指向本機或保留位址）"
+    if (
+        ip_obj.version != 4
+        or not ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return False, "氣象站 IP 必須為有效的私有區網 IPv4 位址（不可指向公網、本機或保留位址）"
     return True, ""
 
 
@@ -4069,11 +4095,15 @@ def _fetch_hp1000_pull(ip):
     def _hp_cmd(arg):
         return (b"PC2000".ljust(8, b"\x00") + b"READ".ljust(8, b"\x00") + arg.encode("ascii").ljust(12, b"\x00")).ljust(40, b"\x00")
 
+    lan_bind_ip = _detect_lan_ipv4()
+    if not lan_bind_ip or lan_bind_ip == "127.0.0.1":
+        return False
+
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.settimeout(4.0)
     try:
-        srv.bind(("0.0.0.0", 6500))
+        srv.bind((lan_bind_ip, 6500))
         srv.listen(2)
     except OSError:
         srv.close()
@@ -4329,9 +4359,11 @@ def _fetch_open_meteo(lat, lon, is_fallback=False):
         "&current=temperature_2m,relative_humidity_2m,rain,weather_code,shortwave_radiation"
         "&daily=rain_sum&timezone=auto&forecast_days=1"
     )
+    if not url.startswith("https://api.open-meteo.com/"):
+        return False
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "SolarStationMonitor/1.0"})
-        with urllib.request.urlopen(req, timeout=6.0) as resp:
+        with urllib.request.urlopen(req, timeout=6.0) as resp:  # nosec B310
             j = json.loads(resp.read(65536).decode("utf-8", errors="ignore"))
         cur = j.get("current") or {}
         daily = j.get("daily") or {}
@@ -4453,6 +4485,7 @@ def api_weather_push():
 @app.route("/api/dtu/ping", methods=["POST"])
 @login_required
 def api_dtu_ping():
+    import shutil
     import subprocess
     if _record_rate_hit(f"dtu_ping:{_get_client_ip()}", limit=10, window=60):
         return jsonify({"ok": False, "error": "測試過於頻繁，請稍後再試"}), 429
@@ -4465,23 +4498,25 @@ def api_dtu_ping():
     if not ok_ip:
         return jsonify({"ok": False, "error": err_msg.replace("氣象站", "採集器")}), 400
 
+    ping_bin = shutil.which("ping")
     ping_ok = False
     latency_ms = None
-    try:
-        proc = subprocess.run(
-            ["ping", "-c", "2", "-W", "1", ip_str],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=5,
-        )
-        ping_ok = (proc.returncode == 0)
-        if ping_ok:
-            m = re.search(r"time=([0-9.]+)\s*ms", proc.stdout)
-            if m:
-                latency_ms = round(float(m.group(1)), 1)
-    except Exception:
-        ping_ok = False
+    if ping_bin:
+        try:
+            proc = subprocess.run(  # nosec B603
+                [ping_bin, "-c", "2", "-W", "1", ip_str],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5,
+            )
+            ping_ok = (proc.returncode == 0)
+            if ping_ok:
+                m = re.search(r"time=([0-9.]+)\s*ms", proc.stdout)
+                if m:
+                    latency_ms = round(float(m.group(1)), 1)
+        except Exception:
+            ping_ok = False
 
     with state_lock:
         last_ts = int(latest_data.get("timestamp", 0) or 0)
@@ -4533,6 +4568,9 @@ def _start_lan_weather_push_server():
         def log_message(self, format, *args):
             pass
 
+        def _safe_log_val(self, val):
+            return re.sub(r"[\r\n\x00-\x1f\x7f]", "", str(val or ""))[:120]
+
         def _handle(self, raw_body=b""):
             parsed = urllib.parse.urlparse(self.path)
             clean_path = parsed.path.rstrip("/")
@@ -4542,13 +4580,13 @@ def _start_lan_weather_push_server():
                 self.end_headers()
                 return
             if clean_path not in ("", "/api/weather/push", "/data/report") and not clean_path.endswith("updateweatherstation.php"):
-                print(f"[WeatherPush] 404 from {client_ip} path={self.path}", flush=True)
+                print(f"[WeatherPush] 404 from {self._safe_log_val(client_ip)} path={self._safe_log_val(self.path)}", flush=True)
                 self.send_response(404)
                 self.end_headers()
                 return
             q = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=False))
             if not _verify_weather_push_auth(client_ip, q.get("token", "")):
-                print(f"[WeatherPush] 403 from {client_ip} path={clean_path}", flush=True)
+                print(f"[WeatherPush] 403 from {self._safe_log_val(client_ip)} path={self._safe_log_val(clean_path)}", flush=True)
                 self.send_response(403)
                 self.end_headers()
                 return
@@ -4556,7 +4594,7 @@ def _start_lan_weather_push_server():
                 body_str = raw_body.decode("utf-8", errors="ignore")
                 q.update(dict(urllib.parse.parse_qsl(body_str, keep_blank_values=False)))
             ok = _ingest_ecowitt_or_wu_params(q, source_ip=client_ip)
-            print(f"[WeatherPush] {client_ip} {clean_path} ok={ok} keys={list(q.keys())[:8]}", flush=True)
+            print(f"[WeatherPush] {self._safe_log_val(client_ip)} {self._safe_log_val(clean_path)} ok={ok} keys={[self._safe_log_val(k) for k in list(q.keys())[:8]]}", flush=True)
             self.send_response(200 if ok else 400)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.end_headers()
@@ -4566,8 +4604,17 @@ def _start_lan_weather_push_server():
             self._handle()
 
         def do_POST(self):
-            clen = min(16384, int(self.headers.get("Content-Length", "0") or 0))
-            body = self.rfile.read(clen) if clen > 0 else b""
+            try:
+                raw_clen = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                self.send_response(400)
+                self.end_headers()
+                return
+            if raw_clen < 0 or raw_clen > 16384:
+                self.send_response(413 if raw_clen > 16384 else 400)
+                self.end_headers()
+                return
+            body = self.rfile.read(raw_clen) if raw_clen > 0 else b""
             self._handle(body)
 
     try:

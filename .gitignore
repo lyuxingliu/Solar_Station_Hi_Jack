@@ -9,3 +9,6 @@ AGENTS.md
 *.bak
 *.log
 backups/
+
+# Security audit reports
+secure-test-report/

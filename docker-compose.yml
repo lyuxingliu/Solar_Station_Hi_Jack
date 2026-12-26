@@ -3,6 +3,8 @@ services:
     image: eclipse-mosquitto:2
     container_name: solar-mosquitto
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ports:
       # Security note: Avoid exposing port 1883 to the public internet.
       # Strongly recommended: bind only to your LAN IPv4 (e.g. "<YOUR_LAN_IPV4>:1883:1883")
@@ -18,6 +20,8 @@ services:
     image: solar-station-hi-jack:latest
     container_name: solar-web
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       - mosquitto
     environment:
