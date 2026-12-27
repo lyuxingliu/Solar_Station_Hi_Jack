@@ -14,6 +14,8 @@ RUN apt-get update \
     && ln -snf /usr/share/zoneinfo/${TZ} /etc/localtime && echo "${TZ}" > /etc/timezone \
     && groupadd -g 1000 solar \
     && useradd -u 1000 -g 1000 -m -s /bin/bash solar \
+    && mkdir -p /opt/solar_web \
+    && chown 1000:1000 /opt/solar_web \
     && pip install --no-cache-dir -r /tmp/requirements.txt \
     && rm -f /tmp/requirements.txt
 
