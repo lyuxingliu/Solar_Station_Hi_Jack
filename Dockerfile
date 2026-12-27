@@ -7,7 +7,11 @@ ENV TZ=${TZ} \
 
 COPY requirements.txt /tmp/requirements.txt
 
-RUN ln -snf /usr/share/zoneinfo/${TZ} /etc/localtime && echo "${TZ}" > /etc/timezone \
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends iputils-ping \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -snf /usr/share/zoneinfo/${TZ} /etc/localtime && echo "${TZ}" > /etc/timezone \
     && groupadd -g 1000 solar \
     && useradd -u 1000 -g 1000 -m -s /bin/bash solar \
     && pip install --no-cache-dir -r /tmp/requirements.txt \

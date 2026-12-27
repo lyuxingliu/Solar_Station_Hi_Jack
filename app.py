@@ -407,6 +407,15 @@ def init_db():
             charge_mode_code INTEGER
         )
     """)
+    t_cols = [r[1] for r in cur.execute("PRAGMA table_info(telemetry)").fetchall()]
+    for col_name, col_def in [
+        ("usable_kwh", "REAL DEFAULT 0.0"),
+        ("est_output_w", "REAL DEFAULT 0.0"),
+        ("mppt_eff", "REAL DEFAULT 0.0"),
+        ("est_rem_hours", "REAL DEFAULT 0.0"),
+    ]:
+        if col_name not in t_cols:
+            cur.execute(f"ALTER TABLE telemetry ADD COLUMN {col_name} {col_def}")
     cur.execute("""
         CREATE TABLE IF NOT EXISTS action_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -545,6 +554,7 @@ _soc_state = {
     "last_ts": 0,
     "rest_since_ts": 0,
     "last_save_ts": 0,
+    "low_v_hits": 0,
 }
 
 def _volt_to_ocv_soc(batt_v: float) -> float:
@@ -600,9 +610,10 @@ def update_coulomb_soc(
     pv_power: float,
     est_output_w: float,
     grid_chg_pct: int = 20,
+    grid_chg_dc_w: float = 0.0,
     persist: bool = True,
 ):
-    """以安時/能量積分計算電池容量，避免充電時電壓驟升直接跳 100%；靜置時緩慢以開路電壓自動校準。"""
+    """以安時/能量積分計算電池容量，避免充電時電壓驟升直接跳 100% 或重載瞬間壓降誤砍 0%；靜置／浮充時自動平滑校準。"""
     if batt_v <= 10.0:
         return 0, 0.0
 
@@ -624,15 +635,41 @@ def update_coulomb_soc(
         is_pv_chg = ctrl_chg_a > 0
 
         if is_bypass:
+            _soc_state["low_v_hits"] = 0
             if is_grid_chg or is_pv_chg:
-                _soc_state["rest_since_ts"] = 0
+                if is_grid_chg or ctrl_chg_a > 2:
+                    _soc_state["rest_since_ts"] = 0
                 if dt > 0:
-                    # 鉛酸高電量(>85%)進入恆壓吸收期，充電電流自然遞減
-                    taper = 1.0 if cur_soc <= 85.0 else max(0.25, 1.0 - (cur_soc - 85.0) / 20.0)
-                    grid_dc_a = (MAX_GRID_CHG_DC_A * max(5, min(100, grid_chg_pct)) / 100.0) * taper if is_grid_chg else 0.0
-                    dc_in_w = (batt_v * grid_dc_a * 0.85) + (pv_power * 0.88 if is_pv_chg else 0.0)
+                    # 優先採用外層已校準之市電充電直流功率（統一充電模型）
+                    if is_grid_chg and grid_chg_dc_w > 0.0:
+                        grid_in_w = grid_chg_dc_w * 0.90
+                    elif is_grid_chg:
+                        taper = 1.0 if cur_soc <= 85.0 else max(0.25, 1.0 - (cur_soc - 85.0) / 20.0)
+                        grid_dc_a = (MAX_GRID_CHG_DC_A * max(5, min(100, grid_chg_pct)) / 100.0) * taper
+                        grid_in_w = batt_v * grid_dc_a * 0.85
+                    else:
+                        grid_in_w = 0.0
+                    dc_in_w = grid_in_w + (pv_power * 0.88 if is_pv_chg else 0.0)
                     delta_soc = (dc_in_w * (dt / 3600.0) / BATT_TOTAL_WH) * 100.0
                     cur_soc = min(100.0, cur_soc + delta_soc)
+                    # 防止電池已進入吸收／浮充 (>=53.5V) 時 SOC 仍長期卡在低電量
+                    if batt_v >= 53.5 and cur_soc < 90.0:
+                        alpha = min(0.10, (dt / 60.0) * 0.04)
+                        cur_soc = cur_soc + (92.0 - cur_soc) * alpha
+                # 微量太陽能浮充 (<=2A) 且卸載電壓明顯高於 OCV 估計值時，允許緩慢回正避免卡死 0%
+                if (not is_grid_chg) and ctrl_chg_a <= 2:
+                    if batt_v >= 50.5:
+                        ocv_soc = _volt_to_ocv_soc(batt_v)
+                        if cur_soc < ocv_soc - 15.0:
+                            if _soc_state["rest_since_ts"] == 0:
+                                _soc_state["rest_since_ts"] = now_ts
+                            elif (now_ts - _soc_state["rest_since_ts"]) >= 180 and dt > 0:
+                                alpha = min(0.08, (dt / 60.0) * 0.03)
+                                cur_soc = cur_soc + (ocv_soc - cur_soc) * alpha
+                        else:
+                            _soc_state["rest_since_ts"] = 0
+                    else:
+                        _soc_state["rest_since_ts"] = 0
             else:
                 # 旁路靜置未充電：靜置超過 5 分鐘後，緩慢以開路電壓校準消除累積誤差
                 if _soc_state["rest_since_ts"] == 0:
@@ -652,9 +689,17 @@ def update_coulomb_soc(
                     net_w = pv_power - (est_output_w / 0.90)
                 delta_soc = (net_w * (dt / 3600.0) / BATT_TOTAL_WH) * 100.0
                 cur_soc = max(0.0, min(100.0, cur_soc + delta_soc))
-            # 低壓安全下修防線：電壓逼近下限時以電壓查表為上限，避免低電保護失靈
-            if batt_v <= 47.0:
-                cur_soc = min(cur_soc, _volt_to_ocv_soc(batt_v))
+            # IR 壓降補償＋連續 3 筆去抖動低壓下修：避免單一重載啟動突波將 SOC 瞬間砍成 0%
+            disch_a = max(0.0, (est_output_w / 0.90 - pv_power) / max(40.0, batt_v))
+            comp_v = batt_v + min(2.8, disch_a * 0.08)
+            if comp_v <= 47.0 or batt_v <= 44.0:
+                _soc_state["low_v_hits"] = int(_soc_state.get("low_v_hits", 0)) + 1
+            else:
+                _soc_state["low_v_hits"] = 0
+            if _soc_state["low_v_hits"] >= 3:
+                ocv_cap = _volt_to_ocv_soc(comp_v)
+                if cur_soc > ocv_cap:
+                    cur_soc = cur_soc + (ocv_cap - cur_soc) * 0.35
 
         cur_soc = max(0.0, min(100.0, cur_soc))
         _soc_state["soc_pct"] = cur_soc
@@ -777,6 +822,66 @@ def parse_vphbq(co_b64):
     base_out_w = round(INVERTER_RATED_W * max(0, raw_load_pct) / 100.0, 1)
     grid_chg_pct = raw[54] if (len(raw) > 54 and 5 <= raw[54] <= 100) else 20
     now_ts = int(time.time())
+
+    # 先同步逆變器參數，並先完成旁路負載／市電充電電流分離與高負載校正，再進行 SOC 庫侖積分
+    sync_inverter_params_from_raw(co_b64)
+
+    est_output_w = base_out_w
+    load_percent = raw_load_pct
+    if (
+        raw_load_pct == 0
+        and pv_power <= 5
+        and grid_voltage > 80
+        and output_voltage > 80
+        and inv_chg_a > 0
+    ):
+        BYPASS_CURRENT_OFFSET = 2.2
+        est_output_w = round((inv_chg_a + BYPASS_CURRENT_OFFSET) * output_voltage, 1)
+
+    grid_chg_dc_a = 0.0
+    grid_chg_dc_w = 0.0
+    est_bypass_load_a = 0.0
+    est_grid_input_a = 0.0
+
+    if is_bypass and grid_voltage > 80 and output_voltage > 80:
+        is_grid_chg_active = (charge_mode_code in (1, 2)) and (batt_voltage >= 52.5) and (inv_chg_a >= 4.0)
+        if is_grid_chg_active:
+            # 依實測校準（[04 ACP] 10% ≈ 25.5A DC、20% ≈ 40.6A DC）分離市電充電直流電流與旁路負載電流
+            try:
+                acp_pct = float(get_inverter_params().get("grid_charge_current_pct", "10") or 10.0)
+            except Exception:
+                acp_pct = 10.0
+            cap_dc_a = max(10.0, min(80.0, 10.4 + 1.51 * acp_pct))
+            if inv_chg_a >= 10.0:
+                grid_chg_dc_a = round(min(cap_dc_a, max(0.0, inv_chg_a - 6.0)), 1)
+            else:
+                grid_chg_dc_a = round(max(1.0, inv_chg_a * 0.40), 1)
+            grid_chg_dc_w = round(grid_chg_dc_a * batt_voltage, 1)
+            est_bypass_load_a = round(max(0.0, (inv_chg_a - grid_chg_dc_a) + 2.2), 1)
+            est_output_w = round(est_bypass_load_a * output_voltage, 1)
+            charger_ac_a = grid_chg_dc_w / (max(180.0, grid_voltage * 2.0) * 0.85)
+            est_grid_input_a = round(est_bypass_load_a + charger_ac_a, 1)
+        else:
+            est_bypass_load_a = round(inv_chg_a + 2.2, 1) if inv_chg_a > 0 else 0.0
+            est_grid_input_a = est_bypass_load_a
+            if est_output_w <= 1.0 and raw_load_pct == 0:
+                est_output_w = round((inv_chg_a + 2.2) * output_voltage, 1)
+
+    # 非旁路逆變模式下，GPLX6.3K 的 raw[29] 負載百分比對 220V/高瓦數負載（如電熱水器）常低報：
+    # 依能量守恆以 PV 實發功率 (×0.92 逆變效率) 與壓降補貼修正估算輸出功率，還原真實峰值。
+    if not is_bypass:
+        if pv_power > est_output_w and (batt_voltage >= 55.0 or (batt_voltage > 40.0 and batt_voltage <= 52.8)):
+            sag_assist = min(600.0, max(0.0, (52.8 - batt_voltage) * 180.0)) if (batt_voltage <= 52.5 and pv_power >= 700.0) else 0.0
+            adj_w = round(pv_power * 0.92 + sag_assist, 1)
+            if adj_w > est_output_w:
+                est_output_w = adj_w
+                load_percent = min(100, int(round((adj_w / INVERTER_RATED_W) * 100.0)))
+
+    # 旁路模式下由估算輸出功率反推負載百分比（以額定 6500W 計算）
+    if load_percent == 0 and est_output_w > 1.0:
+        load_percent = min(100, int(round((est_output_w / INVERTER_RATED_W) * 100.0)))
+
+    # 以校正後的負載功率與實測市電充電直流功率進行庫侖積分
     est_soc, usable_kwh = update_coulomb_soc(
         now_ts=now_ts,
         batt_v=batt_voltage,
@@ -785,12 +890,14 @@ def parse_vphbq(co_b64):
         inv_chg_a=inv_chg_a,
         ctrl_chg_a=ctrl_chg_a,
         pv_power=pv_power,
-        est_output_w=base_out_w,
+        est_output_w=est_output_w,
         grid_chg_pct=grid_chg_pct,
+        grid_chg_dc_w=grid_chg_dc_w,
     )
-    est_output_w, mppt_eff, est_rem_hours = calc_power_and_efficiency(
+    _, mppt_eff, _ = calc_power_and_efficiency(
         batt_voltage, inv_chg_a, ctrl_chg_a, raw_load_pct, pv_v, pv_current, usable_kwh, soc=est_soc, is_bypass=is_bypass
     )
+    est_rem_hours = round(usable_kwh / (est_output_w / 1000.0), 1) if (est_output_w > 1.0 and usable_kwh > 0) else 0.0
 
     charge_map = {1: "只用市電", 2: "混合充電", 3: "只用太陽能"}
     work_mode_code = raw[52] if len(raw) > 52 else 0
@@ -811,7 +918,11 @@ def parse_vphbq(co_b64):
         "est_rem_hours": est_rem_hours,
         "inv_charge_current": inv_chg_a,
         "ctrl_charge_current": ctrl_chg_a,
-        "load_percent": raw_load_pct,
+        "grid_chg_dc_a": grid_chg_dc_a,
+        "grid_chg_dc_w": grid_chg_dc_w,
+        "est_bypass_load_a": est_bypass_load_a,
+        "est_grid_input_a": est_grid_input_a,
+        "load_percent": load_percent,
         "raw_load_percent": raw_load_pct,
         "is_bypass": is_bypass,
         "inv_temp": raw[30],
@@ -831,16 +942,6 @@ def parse_vphbq(co_b64):
 def store_telemetry(d):
     try:
         conn = get_db()
-        cols = [r[1] for r in conn.execute("PRAGMA table_info(telemetry)").fetchall()]
-        for col_name, col_def in [
-            ("usable_kwh", "REAL DEFAULT 0.0"),
-            ("est_output_w", "REAL DEFAULT 0.0"),
-            ("mppt_eff", "REAL DEFAULT 0.0"),
-            ("est_rem_hours", "REAL DEFAULT 0.0"),
-        ]:
-            if col_name not in cols:
-                conn.execute(f"ALTER TABLE telemetry ADD COLUMN {col_name} {col_def}")
-
         row_map = {
             "ts": d["timestamp"],
             "grid_voltage": d["grid_voltage"],
@@ -1480,6 +1581,7 @@ def evaluate_peak_shave(cfg, tou_target_mode=None, tou_reason=""):
 # ================= 智慧供電模式自動切換 ([02] UTI <-> SOL) =================
 smart_supply_runtime = {"state": "disabled", "text": "未啟用"}
 _smart_low_batt_locked = False
+_smart_low_batt_hits = 0
 _smart_sunset_hits = 0
 _smart_last_switch_ts = 0
 _smart_last_state = None
@@ -1493,10 +1595,11 @@ def evaluate_smart_supply(cfg, tou_target_mode=None):
       (4) 離峰時段（排程 tou_target_mode == 1）：未滿電 (<98%) 維持 UTI 由市電充滿，充飽且有日照即回到 (1) SOL。
     """
     global smart_supply_runtime, last_work_mode_cmd_ts
-    global _smart_low_batt_locked, _smart_sunset_hits, _smart_last_switch_ts, _smart_last_state
+    global _smart_low_batt_locked, _smart_low_batt_hits, _smart_sunset_hits, _smart_last_switch_ts, _smart_last_state
 
     if cfg.get("smart_supply_enabled", "1") != "1":
         _smart_low_batt_locked = False
+        _smart_low_batt_hits = 0
         _smart_sunset_hits = 0
         smart_supply_runtime = {"state": "disabled", "text": "未啟用（交由逆變器自行切換）"}
         _smart_last_state = "disabled"
@@ -1529,10 +1632,17 @@ def evaluate_smart_supply(cfg, tou_target_mode=None):
     est_w = float(data.get("est_output_w", 0) or 0)
 
     recover_soc = min(92.0, min_soc + 10.0)
-    if cur_soc <= min_soc or (cur_v > 10.0 and cur_v <= 48.0):
+    if cur_v > 10.0 and cur_v <= 44.5:
         _smart_low_batt_locked = True
-    elif _smart_low_batt_locked and cur_soc >= recover_soc and cur_v >= 49.0:
-        _smart_low_batt_locked = False
+        _smart_low_batt_hits = 3
+    elif cur_soc <= min_soc or (cur_v > 10.0 and cur_v <= 48.0):
+        _smart_low_batt_hits += 1
+        if _smart_low_batt_hits >= 3:
+            _smart_low_batt_locked = True
+    else:
+        _smart_low_batt_hits = 0
+        if _smart_low_batt_locked and cur_soc >= recover_soc and cur_v >= 49.0:
+            _smart_low_batt_locked = False
 
     # 日落判斷（PV < 30V 連續 3 次，避開瞬間誤判）
     if pv_v < 30.0:
@@ -1600,7 +1710,8 @@ def evaluate_smart_supply(cfg, tou_target_mode=None):
         prev = _smart_last_state
         _smart_last_state = new_state
         if prev is not None and new_state in ("uti_low_batt", "uti_pv_short", "sol_active"):
-            add_log("智慧供電", text)
+            if not (new_state == "sol_active" and prev == "sol_twilight"):
+                add_log("智慧供電", text)
 
 # ================= 故障偵測引擎 =================
 def evaluate_alerts(data, cfg):
@@ -2814,94 +2925,6 @@ def api_change_password():
     session["csrf_token"] = new_csrf
     add_log(user["username"], "已修改登入密碼")
     return jsonify({"ok": True, "message": "密碼已更新", "csrf_token": new_csrf})
-
-
-# ================= 夜間旁路功率安全修正包裝 =================
-if "_orig_parse_vphbq" not in globals() and "parse_vphbq" in globals():
-    _orig_parse_vphbq = parse_vphbq
-    def parse_vphbq(*args, **kwargs):
-        d = _orig_parse_vphbq(*args, **kwargs)
-        if args:
-            sync_inverter_params_from_raw(args[0])
-        if isinstance(d, dict):
-            if (
-                d.get("load_percent", 0) == 0
-                and d.get("pv_power", 0) <= 5
-                and d.get("grid_voltage", 0) > 80
-                and d.get("output_voltage", 0) > 80
-                and d.get("inv_charge_current", 0) > 0
-            ):
-                BYPASS_CURRENT_OFFSET = 2.2
-                d["est_output_w"] = round((d["inv_charge_current"] + BYPASS_CURRENT_OFFSET) * d["output_voltage"], 1)
-        # 旁路模式（夜間旁路 / 白天 PV 旁路 / 市電充電旁路）負載與市電充電分離校正
-        if isinstance(d, dict):
-            cur_est_w = float(d.get('est_output_w', 0) or 0)
-            load_pct = float(d.get('load_percent', 0) or 0)
-            in_v = float(d.get('grid_voltage', 0) or 0)
-            out_v = float(d.get('output_voltage', 0) or 0)
-            inv_a = float(d.get('inv_charge_current', 0) or 0)
-            batt_v = float(d.get('battery_voltage', 0) or 0)
-            chg_code = int(d.get('charge_mode_code', 0) or 0)
-            is_byp = bool(d.get('is_bypass', False)) or (load_pct == 0 and in_v > 80 and out_v > 80)
-
-            grid_chg_dc_a = 0.0
-            grid_chg_dc_w = 0.0
-            est_bypass_load_a = 0.0
-            est_grid_input_a = 0.0
-
-            if is_byp and in_v > 80 and out_v > 80:
-                is_grid_chg_active = (chg_code in (1, 2)) and (batt_v >= 52.5) and (inv_a >= 4.0)
-                if is_grid_chg_active:
-                    # 依實測校準（[04 ACP] 10% ≈ 25.5A DC、20% ≈ 40.6A DC）分離市電充電直流電流與旁路負載電流
-                    # 恆壓尾段充電電流衰減至 4~10A 時平滑銜接，避免跌破門檻突然把充電電流全部倒回家庭負載
-                    try:
-                        acp_pct = float(get_inverter_params().get("grid_charge_current_pct", "10") or 10.0)
-                    except Exception:
-                        acp_pct = 10.0
-                    cap_dc_a = max(10.0, min(80.0, 10.4 + 1.51 * acp_pct))
-                    if inv_a >= 10.0:
-                        grid_chg_dc_a = round(min(cap_dc_a, max(0.0, inv_a - 6.0)), 1)
-                    else:
-                        grid_chg_dc_a = round(max(1.0, inv_a * 0.40), 1)
-                    grid_chg_dc_w = round(grid_chg_dc_a * batt_v, 1)
-                    est_bypass_load_a = round(max(0.0, (inv_a - grid_chg_dc_a) + 2.2), 1)
-                    d['est_output_w'] = round(est_bypass_load_a * out_v, 1)
-                    # 市電總輸入電流 ≈ 旁路負載電流 + 充電器 AC 側電流（220V 分相輸入、效率 0.85）
-                    charger_ac_a = grid_chg_dc_w / (max(180.0, in_v * 2.0) * 0.85)
-                    est_grid_input_a = round(est_bypass_load_a + charger_ac_a, 1)
-                else:
-                    est_bypass_load_a = round(inv_a + 2.2, 1) if inv_a > 0 else 0.0
-                    est_grid_input_a = est_bypass_load_a
-                    if cur_est_w <= 1.0 and load_pct == 0:
-                        d['est_output_w'] = round((inv_a + 2.2) * out_v, 1)
-            d['grid_chg_dc_a'] = grid_chg_dc_a
-            d['grid_chg_dc_w'] = grid_chg_dc_w
-            d['est_bypass_load_a'] = est_bypass_load_a
-            d['est_grid_input_a'] = est_grid_input_a
-
-            # 非旁路逆變模式下，GPLX6.3K 的 raw[29] 負載百分比對 220V/高瓦數負載（如電熱水器）常低報：
-            # 當電池處於滿電浮充 (>=55.0V) 或重載壓降 (<=52.8V) 且 PV 功率明顯高於回報負載時，
-            # 依能量守恆以 PV 實發功率 (×0.92 逆變效率) 與壓降補貼修正估算輸出功率，還原真實峰值。
-            if not is_byp:
-                pv_w = float(d.get('pv_power', 0) or 0)
-                if pv_w > cur_est_w and (batt_v >= 55.0 or (batt_v > 40.0 and batt_v <= 52.8)):
-                    sag_assist = min(600.0, max(0.0, (52.8 - batt_v) * 180.0)) if (batt_v <= 52.5 and pv_w >= 700.0) else 0.0
-                    adj_w = round(pv_w * 0.92 + sag_assist, 1)
-                    if adj_w > cur_est_w:
-                        d['est_output_w'] = adj_w
-                        d['load_percent'] = min(100, int(round((adj_w / 6500.0) * 100.0)))
-        # 重新推估無太陽能時的剩餘可用時數（涵蓋夜間旁路功率重算後的值）
-        if isinstance(d, dict):
-            est_w = float(d.get('est_output_w', 0) or 0)
-            usable_kwh = float(d.get('usable_kwh', 0) or 0)
-            if est_w > 1.0 and usable_kwh > 0:
-                d['est_rem_hours'] = round(usable_kwh / (est_w / 1000.0), 1)
-            else:
-                d['est_rem_hours'] = 0.0
-            # 旁路模式下由估算輸出功率反推負載百分比（以額定 6500W 計算）
-            if float(d.get('load_percent', 0) or 0) == 0 and est_w > 1.0:
-                d['load_percent'] = min(100, int(round((est_w / 6500.0) * 100.0)))
-        return d
 
 
 # ================= PWA Service Worker 與唯讀桌面小工具 API =================
