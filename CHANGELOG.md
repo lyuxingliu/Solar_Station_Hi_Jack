@@ -4,6 +4,21 @@ All notable changes to **Solar_Station_Hi_Jack** are documented in this file.
 
 ---
 
+## [2026-12-27] — 資安審查修補、電池 SOC 防誤砍與智慧供電去抖動優化
+
+### 🔒 安全性強化 (Security)
+- **釘選相依套件安全版本**：將 [requirements.txt](requirements.txt) 釘選至最新穩定修補版（`Flask==3.1.3`、`Werkzeug==3.1.9`、`paho-mqtt==2.2.0`），消除 `osv-scanner` 範圍宣告告警。
+- **補齊 SSRF、Session 吊銷與帳號列舉防護**：`_validate_lan_station_ip()` 新增嚴格私有區網 IPv4 檢查（阻擋公網與保留位址）；登入與密碼變更加入 `HMAC-SHA256` 密碼指紋（`session["pw_sig"]`），變更／重設密碼後立即吊銷既有 Session；統一 `/api/forgot_password` 回應訊息降低帳號列舉風險。
+- **強化氣象推送、預設檔與 SAST/容器安全**：加固 `_WeatherPushHandler` 的 `Content-Length` 驗證（`0..16384`）與日誌控制字元淨化；修正逆變器情境設定檔保護鍵名 `comm_baudrate`；消除 Bandit `B104`/`B310`/`B603`/`B607`；為 [Dockerfile](Dockerfile) 補上 `HEALTHCHECK`、為 [docker-compose.yml](docker-compose.yml) 加上 `no-new-privileges:true`，並於 [.gitignore](.gitignore) 納入 `secure-test-report/`。
+
+### 🐛 問題修復與優化 (Fixed & Improved)
+- **修正重載瞬間壓降（IR Drop）誤將電池 SOC 砍成 `0%`**：`update_coulomb_soc()` 加入內阻壓降補償與連續 3 筆低壓去抖動平滑下修，並於高壓吸收／浮充（`≥53.5V`）與微量太陽能卸載（`≤2A`、`≥50.5V`）時自動緩慢回正，避免卡死低電量。
+- **重構 `parse_vphbq()` 統一充電電流與負載校正順序**：移除 `_orig_parse_vphbq` Monkey-Patch，改為先完成市電充電電流分離與高瓦數負載校正，再將校正後數值送入庫侖積分。
+- **智慧供電低電保護去抖動與消除洗版**：`evaluate_smart_supply()` 加入低電保護連續 3 筆去抖動（保留 `≤44.5V` 緊急硬底線），並略過 `sol_twilight ↔ sol_active` 的重複狀態日誌。
+- **效能與容器診斷改善**：將 `telemetry` 欄位遷移檢查由每次寫入的 `store_telemetry()` 移至啟動執行一次的 `init_db()`；於 [Dockerfile](Dockerfile) 安裝 `iputils-ping` 以支援容器內 `/api/dtu/ping` 診斷。
+
+---
+
 ## [2026-12-21] — Docker / Docker Compose 部署支援與雙語說明文件
 
 ### ✨ 新增功能 (Added)
