@@ -7,7 +7,6 @@ from .ops import ops_bp
 
 def register_blueprints(flask_app):
     """註冊所有功能 Blueprints 至 Flask app 實例。"""
-    flask_app.register_blueprint(auth_bp)
-    flask_app.register_blueprint(monitor_bp)
-    flask_app.register_blueprint(inverter_bp)
-    flask_app.register_blueprint(ops_bp)
+    for bp in (auth_bp, monitor_bp, inverter_bp, ops_bp):
+        if bp.name not in flask_app.blueprints:
+            flask_app.register_blueprint(bp)

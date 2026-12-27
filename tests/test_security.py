@@ -43,6 +43,7 @@ def _install_minimal_stubs() -> None:
         class _DummyFlask:
             def __init__(self, *a, **kw):
                 self.config = {}
+                self.blueprints = {}
 
             def route(self, *a, **kw):
                 return lambda fn: fn
@@ -61,7 +62,7 @@ def _install_minimal_stubs() -> None:
 
         class _DummyBlueprint:
             def __init__(self, *a, **kw):
-                pass
+                self.name = a[0] if a else ""
 
             def route(self, *a, **kw):
                 return lambda fn: fn
@@ -109,8 +110,9 @@ def _import_app_isolated(base_dir: Path):
         _install_minimal_stubs()
     if str(APP_ROOT) not in sys.path:
         sys.path.insert(0, str(APP_ROOT))
-    if "app" in sys.modules:
-        del sys.modules["app"]
+    for mod_name in list(sys.modules):
+        if mod_name == "app" or mod_name == "solar_app" or mod_name.startswith("solar_app."):
+            del sys.modules[mod_name]
     return importlib.import_module("app")
 
 
