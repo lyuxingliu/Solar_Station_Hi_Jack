@@ -4,6 +4,19 @@ All notable changes to **Solar_Station_Hi_Jack** are documented in this file.
 
 ---
 
+## [2026-12-28] — Blueprint 模組化重構、抽離行內腳本與 CSP Nonce 加固、灰箱測試與 CI/CD 資安門檻
+
+### 🔒 安全性強化 (Security)
+- **抽離 `index.html` 行內腳本並啟用 CSP `nonce`（保留 `/login` 相容性）**：將 [templates/index.html](templates/index.html) 全數行內 `<script>` 與 62 處 `on*=` 事件屬性抽離至 [static/app.js](static/app.js) 並改採安全白名單事件委派（`ACTION_MAP`）；主控制台路由改採每次請求動態產生之 `script-src 'self' 'nonce-...'` 嚴格 CSP，同時保留 `/login` 原有登入介面。
+- **改用 `waitress` 正式 WSGI 伺服器與強制登入 CSRF**：引入 `waitress==3.0.2` 隱藏 `Werkzeug/Python` 版本標頭，為 HTML／API 回應統一加上 `Cache-Control: no-store`，並強制 `/login` 與 `/api/forgot_password` 無條件驗證 CSRF Token。
+- **三層灰箱資安測試與 GitHub Actions CI/CD 門檻**：新增 [tests/test_security.py](tests/test_security.py)（離線安全邏輯、Flask `test_client()` 完整灰箱對抗、線上唯讀驗證）與 [.github/workflows/ci.yml](.github/workflows/ci.yml)（40 碼 SHA 釘選、自動執行 `pytest`、`bandit`、`pip-audit` 與 Docker 建置驗證）。
+
+### 🏗️ 架構重構與優化 (Refactored & Improved)
+- **主程式 `app.py` 瘦身模組化**：將原先逾 4,600 行的單體 [app.py](app.py) 精簡為 44 行啟動入口，核心引擎與路由拆分為 `solar_app/core.py` 及 4 個 Flask Blueprints（`auth`、`monitor`、`inverter`、`ops`）。
+- **智慧供電低壓門檻連動系統設定**：`evaluate_smart_supply()` 改為讀取 `alert_batt_low_v`（不再寫死 `48.0V`），並於狀態訊息同步顯示電量與電壓解除門檻。
+
+---
+
 ## [2026-12-27] — 資安審查修補、電池 SOC 防誤砍與智慧供電去抖動優化
 
 ### 🔒 安全性強化 (Security)

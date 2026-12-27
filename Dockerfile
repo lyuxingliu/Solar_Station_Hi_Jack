@@ -20,6 +20,7 @@ RUN apt-get update \
 WORKDIR /opt/solar_web
 
 COPY --chown=1000:1000 app.py requirements.txt config.example.json ./
+COPY --chown=1000:1000 solar_app/ ./solar_app/
 COPY --chown=1000:1000 i18n/ ./i18n/
 COPY --chown=1000:1000 static/ ./static/
 COPY --chown=1000:1000 templates/ ./templates/
